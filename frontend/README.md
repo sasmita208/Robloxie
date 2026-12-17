@@ -1,16 +1,22 @@
-# React + Vite
+# Secret Santa, Sorted · Frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+React and Vite prototype for creating and joining Secret Santa exchanges. The app uses React Router and stores demo profiles, the active session, and exchanges in this browser's local storage.
 
-Currently, two official plugins are available:
+## Run locally
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+```sh
+npm install
+npm run dev
+```
 
-## React Compiler
+From this directory, `npm run build` creates a production build and `npm run lint` runs Oxlint.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Demo authentication
 
-## Expanding the Oxlint configuration
+Create an account with a name, email, and password of at least eight characters. The browser stores a salted PBKDF2 password verifier rather than the password itself. Login requires both a registered email and the matching password. This is demo authentication, not production-secure authentication.
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+Accounts created before password verification was added can be upgraded by signing up again with the same email and a new password.
+
+The sample exchange uses invite code `SANTA25`. Demo data remains in local storage for this browser. Clear the `robloxie.*` local-storage entries to reset it.
+
+Wishlists, restrictions management, and secret matching are marked as upcoming and are not implemented in this milestone.
