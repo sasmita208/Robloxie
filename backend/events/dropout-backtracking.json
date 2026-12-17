@@ -1,0 +1,12 @@
+{
+  "action": "dropout",
+  "assignments": {
+    "Asha": "Dev",
+    "Dev": "Maya",
+    "Maya": "Ravi",
+    "Ravi": "Zoya",
+    "Zoya": "Asha"
+  },
+  "dropout": "Dev",
+  "forbidden_pairs": [["Asha", "Maya"]]
+}

@@ -1,0 +1,5 @@
+{
+  "action": "draw",
+  "participants": ["Asha", "Dev", "Maya"],
+  "forbidden_pairs": [["Asha", "Dev"]]
+}

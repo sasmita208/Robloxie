@@ -1,0 +1,458 @@
+import sqlite3
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from secrets import token_hex
+from threading import Barrier
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from backend.database import connect_database, initialize_database
+from backend.main import create_app
+
+
+class DrawVersionAPITests(unittest.TestCase):
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.database = folder / "test.sqlite3"
+        key = folder / "jwt.key"
+        key.write_text(token_hex(32), encoding="ascii")
+        self.client = self.enterContext(TestClient(create_app(self.database, key)))
+        self.headers = {}
+        self.users = {}
+        for name in ("Alice", "Bob", "Cara", "Dan", "Eve"):
+            credentials = {"email": f"{name}@example.com", "password": token_hex(16)}
+            response = self.client.post("/signup", json={"name": name, **credentials})
+            self.assertEqual(response.status_code, 201, response.text)
+            login = self.client.post("/login", json=credentials)
+            self.assertEqual(login.status_code, 200, login.text)
+            self.headers[name] = {
+                "Authorization": f"Bearer {login.json()['access_token']}"
+            }
+            self.users[name] = response.json()["id"]
+
+    def call(self, method, path, status, user="Alice", body=None, headers=None):
+        options = {"json": body} if body is not None else {}
+        response = self.client.request(
+            method, path, headers=headers if headers is not None else self.headers.get(user), **options
+        )
+        self.assertEqual(response.status_code, status, f"{method} {path}: {response.text}")
+        return response.json() if response.content else None
+
+    def create_group(self, members=("Bob", "Cara", "Dan")):
+        group = self.call(
+            "POST",
+            "/groups",
+            201,
+            body={"name": "Gift exchange", "budget": "75.00", "exchange_date": "2099-12-20"},
+        )
+        path = f"/groups/{group['id']}"
+        ids = {"Alice": group["participant_id"]}
+        for name in members:
+            joined = self.call(
+                "POST", "/groups/join", 201, name, {"invitation_code": group["invitation_code"]}
+            )
+            ids[name] = joined["participant_id"]
+        return path, group, ids
+
+    def draw(self, path, ids, mapping=None, user="Alice"):
+        if mapping is None:
+            return self.call("POST", path + "/draw", 200, user, {})
+        assignment = {str(ids[giver]): str(ids[recipient]) for giver, recipient in mapping.items()}
+        with patch("backend.exchanges.draw_assignments", return_value=assignment):
+            return self.call("POST", path + "/draw", 200, user, {})
+
+    def pending(self, path, user="Alice"):
+        return self.call("GET", path + "/draws/pending", 200, user)
+
+    def approve(self, path, draw_version_id, user="Alice", status=200):
+        return self.call(
+            "POST", path + f"/draws/{draw_version_id}/approve", status, user, {}
+        )
+
+    def test_initial_draw_is_active_and_history_is_private(self):
+        path, group, ids = self.create_group()
+        self.call("GET", path + "/assignment", 409)
+        result = self.call("POST", path + "/draw", 200, body={})
+        self.assertEqual(result, {"group_id": group["id"], "status": "drawn"})
+        detail = self.call("GET", path, 200, "Bob")
+        self.assertEqual(detail["status"], "drawn")
+        self.assertTrue(detail["draw_completed"])
+        for name in ids:
+            assignment = self.call("GET", path + "/assignment", 200, name)
+            self.assertEqual(set(assignment), {"recipient", "budget", "exchange_date"})
+            self.assertNotIn("giver_id", assignment)
+            self.assertNotIn("assignments", assignment)
+        self.call("GET", path + "/draws/pending", 404)
+        with connect_database(self.database) as connection:
+            version = connection.execute(
+                "SELECT id, status, participant_count FROM draw_versions WHERE group_id = ?",
+                (group["id"],),
+            ).fetchone()
+            self.assertEqual(tuple(version[1:]), ("active", len(ids)))
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM draw_version_assignments WHERE draw_version_id = ?",
+                    (version["id"],),
+                ).fetchone()[0],
+                len(ids),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT type FROM exchange_activity WHERE group_id = ? ORDER BY id DESC LIMIT 1",
+                    (group["id"],),
+                ).fetchone()[0],
+                "draw_completed",
+            )
+
+    def test_dropout_invalidates_draw_and_requires_organiser_approval(self):
+        path, group, ids = self.create_group()
+        self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
+        departure = self.call("POST", path + "/dropout", 200, "Dan", {})
+        self.assertEqual(departure["status"], "pending_approval")
+        self.assertEqual(departure["repair_method"], "direct")
+        version_id = departure["draw_version_id"]
+        pending = self.pending(path)
+        self.assertEqual(
+            set(pending), {"draw_version_id", "status", "participant_count", "created_at"}
+        )
+        self.assertEqual(pending["draw_version_id"], version_id)
+        self.assertEqual(pending["status"], "pending_approval")
+        self.assertEqual(pending["participant_count"], 3)
+        self.call("GET", path, 200, "Bob")
+        self.assertEqual(self.call("GET", path + "/assignment", 409, "Alice")["detail"],
+                         "Assignments are unavailable until the draw is approved.")
+        self.call("GET", path + "/draws/pending", 403, "Bob")
+        self.call("GET", path + "/draws/pending", 404, "Eve")
+        self.approve(path, version_id, user="Bob", status=403)
+        with connect_database(self.database) as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM assignments WHERE group_id = ?", (group["id"],)).fetchone()[0],
+                0,
+            )
+            versions = connection.execute(
+                "SELECT status FROM draw_versions WHERE group_id = ? ORDER BY version_number",
+                (group["id"],),
+            ).fetchall()
+            self.assertEqual([row[0] for row in versions], ["superseded", "pending_approval"])
+        self.call("POST", path + f"/draws/{version_id}/reject", 200, body={})
+        self.assertEqual(self.call("GET", path, 200)["status"], "needs_repair")
+        self.approve(path, version_id, status=409)
+        recovered = self.call("POST", path + "/draw", 200, body={})
+        self.assertEqual(recovered["status"], "pending_approval")
+        next_version = self.pending(path)["draw_version_id"]
+        self.assertNotEqual(next_version, version_id)
+        self.approve(path, next_version)
+        self.assertEqual(self.call("GET", path, 200)["status"], "drawn")
+        for name in ("Alice", "Bob", "Cara"):
+            self.call("GET", path + "/assignment", 200, name)
+        with connect_database(self.database) as connection:
+            self.assertEqual(
+                [row[0] for row in connection.execute(
+                    "SELECT status FROM draw_versions WHERE group_id = ? ORDER BY version_number",
+                    (group["id"],),
+                )],
+                ["superseded", "rejected", "active"],
+            )
+
+    def test_stale_and_duplicate_approval_are_rejected(self):
+        path, group, ids = self.create_group()
+        self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
+        removed = self.call("POST", path + "/dropout", 200, "Dan", {})
+        version_id = removed["draw_version_id"]
+        with connect_database(self.database, write=True) as connection:
+            connection.execute(
+                'UPDATE "groups" SET draw_revision = draw_revision + 1 WHERE id = ?', (group["id"],)
+            )
+        self.approve(path, version_id, status=409)
+        self.assertEqual(self.call("GET", path, 200)["status"], "needs_repair")
+        self.assertEqual(self.call("GET", path + "/assignment", 409)["detail"],
+                         "Assignments are unavailable until the draw is repaired.")
+        with connect_database(self.database) as connection:
+            self.assertEqual(
+                connection.execute("SELECT status FROM draw_versions WHERE id = ?", (version_id,)).fetchone()[0],
+                "superseded",
+            )
+
+    def test_impossible_automatic_repair_keeps_assignments_unavailable(self):
+        path, group, ids = self.create_group()
+        self.call("PUT", path + "/restrictions", 200, body={"pairs": [[ids["Alice"], ids["Bob"]]]})
+        self.draw(path, ids, {"Alice": "Cara", "Cara": "Bob", "Bob": "Dan", "Dan": "Alice"})
+        result = self.call("POST", path + "/dropout", 200, "Dan", {})
+        self.assertEqual(result["status"], "needs_repair")
+        self.assertIsNone(result["draw_version_id"])
+        self.assertEqual(result["repair_method"], None)
+        self.call("GET", path + "/assignment", 409, "Alice")
+        self.call("GET", path + "/draws/pending", 404)
+        with connect_database(self.database) as connection:
+            self.assertEqual(
+                tuple(connection.execute(
+                    'SELECT current_draw_version_id, pending_draw_version_id, draw_completed, needs_repair '
+                    'FROM "groups" WHERE id = ?',
+                    (group["id"],),
+                ).fetchone()),
+                (None, None, 0, 1),
+            )
+
+    def test_gift_progress_is_private_and_tracks_only_current_giver(self):
+        path, group, ids = self.create_group()
+        mapping = {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"}
+        self.draw(path, ids, mapping)
+        initial = self.call("GET", path + "/assignment/progress", 200, "Alice")
+        self.assertEqual(initial["status"], "planning")
+        version_id = initial["draw_version_id"]
+        for status in ("purchased", "wrapped", "ready_to_give", "planning"):
+            saved = self.call(
+                "PUT", path + "/assignment/progress", 200, "Alice",
+                {"draw_version_id": version_id, "status": status},
+            )
+            self.assertEqual(saved, {"draw_version_id": version_id, "status": status})
+        self.call(
+            "PUT", path + "/assignment/progress", 422, "Alice",
+            {"draw_version_id": version_id, "status": "Ready to Give"},
+        )
+        self.call("GET", path + "/assignment/progress", 404, "Eve")
+        self.call(
+            "PUT", path + "/assignment/progress", 409, "Bob",
+            {"draw_version_id": version_id + 100, "status": "wrapped"},
+        )
+        bob_progress = self.call("GET", path + "/assignment/progress", 200, "Bob")
+        self.assertEqual(set(bob_progress), {"draw_version_id", "status"})
+        self.assertEqual(bob_progress["status"], "planning")
+        self.call(
+            "PUT", path + "/assignment/progress", 200, "Alice",
+            {"draw_version_id": version_id, "status": "wrapped"},
+        )
+        self.call(
+            "PUT", path + "/assignment/progress", 200, "Bob",
+            {"draw_version_id": version_id, "status": "purchased"},
+        )
+        departure = self.call("POST", path + "/dropout", 200, "Dan", {})
+        self.assertEqual(departure["status"], "pending_approval")
+        self.call("GET", path + "/assignment/progress", 409, "Alice")
+        new_version = self.pending(path)["draw_version_id"]
+        self.approve(path, new_version)
+        self.assertEqual(
+            self.call("GET", path + "/assignment/progress", 200, "Alice")["status"], "wrapped"
+        )
+        self.assertEqual(
+            self.call("GET", path + "/assignment/progress", 200, "Bob")["status"], "purchased"
+        )
+        self.assertEqual(
+            self.call("GET", path + "/assignment/progress", 200, "Cara")["status"], "planning"
+        )
+        self.call("GET", path + "/assignment/progress", 404, "Dan")
+        with connect_database(self.database) as connection:
+            event_types = {
+                row[0] for row in connection.execute(
+                    "SELECT type FROM exchange_activity WHERE group_id = ?", (group["id"],)
+                )
+            }
+            self.assertTrue({"draw_completed", "draw_invalidated", "draw_repair_attempted",
+                             "draw_pending_approval", "draw_approved"} <= event_types)
+            progress_rows = connection.execute(
+                "SELECT status FROM gift_progress WHERE group_id = ? ORDER BY draw_version_id, giver_id",
+                (group["id"],),
+            ).fetchall()
+            self.assertNotIn("gift_progress", str(event_types))
+            self.assertNotIn("wrapped", str(event_types))
+            self.assertTrue(progress_rows)
+        archived = self.call("POST", path + "/disband", 200)
+        self.assertEqual(archived["status"], "disbanded")
+        history = self.call("GET", path + "/history", 200, "Alice")
+        self.assertNotIn("recipient_id", str(history))
+        self.assertNotIn("wrapped", str(history))
+
+    def test_ownership_change_during_pending_approval_uses_current_organiser(self):
+        path, group, ids = self.create_group()
+        self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
+        removed = self.call("POST", path + "/dropout", 200, "Dan", {})
+        version_id = removed["draw_version_id"]
+        transfer = self.call(
+            "POST", path + "/ownership", 200, body={"organiser_participant_id": ids["Bob"]}
+        )
+        self.assertEqual(transfer["organiser_id"], self.users["Bob"])
+        self.approve(path, version_id, user="Alice", status=403)
+        self.approve(path, version_id, user="Bob")
+        self.assertEqual(self.call("GET", path, 200, "Bob")["status"], "drawn")
+
+    def test_concurrent_ownership_transfer_and_approval_respect_current_organiser(self):
+        path, group, ids = self.create_group()
+        self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
+        version_id = self.call("POST", path + "/dropout", 200, "Dan", {})["draw_version_id"]
+        barrier = Barrier(2, timeout=5)
+
+        def approve_as_alice():
+            barrier.wait()
+            return self.client.post(
+                path + f"/draws/{version_id}/approve", headers=self.headers["Alice"], json={}
+            ).status_code
+
+        def transfer_to_bob():
+            barrier.wait()
+            return self.client.post(
+                path + "/ownership",
+                headers=self.headers["Alice"],
+                json={"organiser_participant_id": ids["Bob"]},
+            ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            approval_future = executor.submit(approve_as_alice)
+            transfer_future = executor.submit(transfer_to_bob)
+            approval_status = approval_future.result()
+            transfer_status = transfer_future.result()
+
+        self.assertEqual(transfer_status, 200)
+        if approval_status == 200:
+            self.assertEqual(self.call("GET", path, 200, "Bob")["status"], "drawn")
+        else:
+            self.assertEqual(approval_status, 403)
+            self.assertEqual(self.call("GET", path, 200, "Bob")["status"], "pending_approval")
+            self.approve(path, version_id, user="Bob")
+            self.assertEqual(self.call("GET", path, 200, "Bob")["status"], "drawn")
+
+    def test_concurrent_approval_and_dropout_never_publish_stale_mapping(self):
+        path, group, ids = self.create_group()
+        self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
+        version_id = self.call("POST", path + "/dropout", 200, "Dan", {})["draw_version_id"]
+        barrier = Barrier(2, timeout=5)
+
+        def approve():
+            barrier.wait()
+            return self.client.post(
+                path + f"/draws/{version_id}/approve", headers=self.headers["Alice"], json={}
+            ).status_code
+
+        def withdraw():
+            barrier.wait()
+            return self.client.post(path + "/dropout", headers=self.headers["Bob"], json={}).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = [executor.submit(approve), executor.submit(withdraw)]
+            outcomes = [future.result() for future in results]
+        self.assertEqual(outcomes[1], 200)
+        self.assertIn(outcomes[0], {200, 409})
+        detail = self.call("GET", path, 200)
+        self.assertIn(detail["status"], {"pending_approval", "needs_repair"})
+        self.call("GET", path + "/assignment", 409, "Alice")
+        with connect_database(self.database) as connection:
+            active = connection.execute(
+                "SELECT COUNT(*) FROM draw_versions WHERE group_id = ? AND status = 'active'",
+                (group["id"],),
+            ).fetchone()[0]
+            self.assertEqual(active, 0)
+
+
+class DrawVersionMigrationTests(unittest.TestCase):
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = folder / "version8.sqlite3"
+        self.empty_migration = folder / "empty.sql"
+        self.empty_migration.touch()
+        with patch("backend.database.DRAW_VERSIONS_MIGRATION", self.empty_migration), \
+             patch("backend.database.NOTIFICATIONS_MIGRATION", self.empty_migration), \
+             patch("backend.database.SCHEMA_VERSION", 8):
+            initialize_database(self.path)
+
+    def seed_v8_rows(self):
+        with connect_database(self.path) as connection:
+            connection.executescript("""
+                INSERT INTO users (id,name,email,password_hash) VALUES
+                    ('a','Alice','alice@example.com','hash'),
+                    ('b','Bob','bob@example.com','hash'),
+                    ('c','Cara','cara@example.com','hash'),
+                    ('d','Dan','dan@example.com','hash');
+                INSERT INTO "groups" (id,name,owner_id,invitation_code) VALUES
+                    (1,'Valid drawn','a','AAAAAAAAAAAAAAAA'),
+                    (2,'Partial drawn','c','BBBBBBBBBBBBBBBB');
+                INSERT INTO participants (id,group_id,user_id) VALUES
+                    (1,1,'a'),(2,1,'b'),(3,1,'c'),(4,2,'c'),(5,2,'d');
+                INSERT INTO wishlists (participant_id,details) VALUES (1,'Keep this note');
+                INSERT INTO restrictions (id,group_id,first_participant_id,second_participant_id)
+                    VALUES (1,2,4,5);
+                INSERT INTO personal_restrictions (group_id,giver_id,recipient_id) VALUES (2,4,5);
+                INSERT INTO assignments (group_id,giver_id,recipient_id) VALUES
+                    (1,1,2),(1,2,3),(1,3,1),(2,4,5);
+                INSERT INTO auth_sessions (id,user_id,expires_at) VALUES ('session-a','a',4102444800);
+                INSERT INTO exchange_activity
+                    (id,group_id,type,actor_id,actor_name,created_at)
+                    VALUES (101,1,'exchange_created','a','Alice',123456);
+                PRAGMA user_version = 8;
+            """)
+
+    def test_v8_migration_backfills_only_valid_assignments_and_preserves_data(self):
+        self.seed_v8_rows()
+        initialize_database(self.path)
+        initialize_database(self.path)
+        with connect_database(self.path) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+            active = connection.execute(
+                """
+                SELECT id, status, participant_count FROM draw_versions
+                WHERE group_id = 1
+                """
+            ).fetchone()
+            self.assertEqual(tuple(active), (1, "active", 3))
+            self.assertEqual(
+                tuple(connection.execute(
+                    'SELECT current_draw_version_id, draw_completed, needs_repair FROM "groups" WHERE id=1'
+                ).fetchone()),
+                (1, 1, 0),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM draw_version_assignments WHERE group_id=1 AND draw_version_id=1"
+                ).fetchone()[0],
+                3,
+            )
+            self.assertEqual(
+                tuple(connection.execute(
+                    'SELECT current_draw_version_id, draw_completed, needs_repair FROM "groups" WHERE id=2'
+                ).fetchone()),
+                (None, 0, 1),
+            )
+            self.assertIsNone(
+                connection.execute("SELECT id FROM draw_versions WHERE group_id=2").fetchone()
+            )
+            self.assertEqual(connection.execute("SELECT details FROM wishlists").fetchone()[0], "Keep this note")
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM assignments").fetchone()[0], 4)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM restrictions").fetchone()[0], 1)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM personal_restrictions").fetchone()[0], 1)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0], 1)
+            self.assertEqual(
+                tuple(connection.execute("SELECT id,type,created_at FROM exchange_activity").fetchone()),
+                (101, "exchange_created", 123456),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM gift_progress WHERE group_id=1 AND status='planning'"
+                ).fetchone()[0],
+                3,
+            )
+
+    def test_failed_v9_migration_rolls_back_completely(self):
+        self.empty_migration.write_text(
+            "ALTER TABLE participants ADD COLUMN migration_probe TEXT;\n"
+            "SELECT * FROM table_that_does_not_exist;\n",
+            encoding="utf-8",
+        )
+        with patch("backend.database.DRAW_VERSIONS_MIGRATION", self.empty_migration):
+            with self.assertRaises(sqlite3.OperationalError):
+                initialize_database(self.path)
+        with connect_database(self.path) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertNotIn(
+                "migration_probe",
+                {row["name"] for row in connection.execute('PRAGMA table_info("participants")')},
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='draw_versions'"
+                ).fetchone()[0],
+                0,
+            )

@@ -1,0 +1,10 @@
+{
+  "action": "dropout",
+  "assignments": {
+    "Asha": "Dev",
+    "Dev": "Maya",
+    "Maya": "Ravi",
+    "Ravi": "Asha"
+  },
+  "dropout": "Dev"
+}
