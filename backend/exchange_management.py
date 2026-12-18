@@ -59,6 +59,7 @@ class ArchivedGroup(BaseModel):
     archived_at: datetime
     archived_by: str
     status: Literal["disbanded"] = "disbanded"
+    active_draw_version_id: int | None = None
 
 
 class ActivityEvent(BaseModel):
@@ -69,6 +70,7 @@ class ActivityEvent(BaseModel):
     participant_id: int | None
     participant_name: str | None
     created_at: datetime
+    draw_version_id: int | None
 
 
 class ArchiveHistory(ArchivedGroup):
@@ -82,6 +84,7 @@ def archive_summary(group):
         exchange_date=group["exchange_date"], organiser_id=group["owner_id"],
         archived_at=datetime.fromtimestamp(group["archived_at"], timezone.utc),
         archived_by=group["archived_by"],
+        active_draw_version_id=None,
     )
 
 
@@ -193,7 +196,7 @@ def archived_history(group_id: GroupID, request: Request, user: CurrentUser):
                        'restriction_request_created', 'restriction_request_cancelled',
                        'redraw_request_created', 'redraw_request_cancelled'
                    ) THEN 'A participant' ELSE actor_name END AS actor_name,
-                   participant_id, participant_name, created_at
+                   participant_id, participant_name, created_at, draw_version_id
             FROM exchange_activity WHERE group_id = ? ORDER BY id
             """,
             (group_id,),

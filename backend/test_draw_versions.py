@@ -283,6 +283,134 @@ class DrawVersionAPITests(unittest.TestCase):
         self.assertNotIn("recipient_id", str(history))
         self.assertNotIn("wrapped", str(history))
 
+    def test_group_summary_version_id_tracks_only_the_current_draw_state(self):
+        path, group, ids = self.create_group()
+        self.assertIsNone(self.call("GET", path, 200)["active_draw_version_id"])
+        self.assertIsNone(self.call("GET", "/groups", 200)[0]["active_draw_version_id"])
+
+        self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
+        drawn = self.call("GET", path, 200)
+        version_id = drawn["active_draw_version_id"]
+        self.assertIsInstance(version_id, int)
+        self.assertEqual(self.call("GET", "/groups", 200)[0]["active_draw_version_id"], version_id)
+        self.assertNotIn("assignments", drawn)
+
+        departure = self.call("POST", path + "/dropout", 200, "Dan", {})
+        self.assertEqual(departure["status"], "pending_approval")
+        self.assertIsNone(self.call("GET", path, 200)["active_draw_version_id"])
+        self.call("POST", path + f"/draws/{departure['draw_version_id']}/reject", 200)
+        self.assertEqual(self.call("GET", path, 200)["status"], "needs_repair")
+        self.assertIsNone(self.call("GET", path, 200)["active_draw_version_id"])
+
+        archived = self.call("POST", path + "/disband", 200)
+        self.assertEqual(archived["status"], "disbanded")
+        self.assertIsNone(archived["active_draw_version_id"])
+        self.assertIsNone(self.call("GET", path + "/history", 200)["active_draw_version_id"])
+        self.assertIsNone(self.call("GET", "/groups/archived", 200)[0]["active_draw_version_id"])
+
+    def test_organiser_gift_progress_summary_is_aggregate_only(self):
+        path, group, ids = self.create_group()
+        response = self.client.get(
+            path + "/gift-progress/summary", headers=self.headers["Alice"]
+        )
+        self.assertEqual(response.status_code, 409, response.text)
+
+        self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
+        version_id = self.call("GET", path, 200)["active_draw_version_id"]
+        for giver, status in (
+            ("Alice", "purchased"),
+            ("Bob", "wrapped"),
+            ("Cara", "ready_to_give"),
+        ):
+            self.call(
+                "PUT", path + "/assignment/progress", 200, giver,
+                {"draw_version_id": version_id, "status": status},
+            )
+
+        summary = self.call("GET", path + "/gift-progress/summary", 200)
+        self.assertEqual(
+            summary,
+            {
+                "draw_version_id": version_id,
+                "total_assignments": 4,
+                "planning": 1,
+                "purchased": 1,
+                "wrapped": 1,
+                "ready_to_give": 1,
+            },
+        )
+        self.assertFalse({"assignments", "givers", "recipients", "records"} & summary.keys())
+        self.call("GET", path + "/gift-progress/summary", 403, "Bob")
+        self.call("GET", path + "/gift-progress/summary", 404, "Eve")
+
+    def test_draw_activity_events_reference_the_relevant_versions(self):
+        path, group, ids = self.create_group()
+        self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
+        first_version_id = self.call("GET", path, 200)["active_draw_version_id"]
+        with connect_database(self.database) as connection:
+            completed = connection.execute(
+                "SELECT draw_version_id FROM exchange_activity "
+                "WHERE group_id = ? AND type = 'draw_completed'",
+                (group["id"],),
+            ).fetchone()
+            non_draw = connection.execute(
+                "SELECT draw_version_id FROM exchange_activity "
+                "WHERE group_id = ? AND type = 'exchange_created'",
+                (group["id"],),
+            ).fetchone()
+        self.assertEqual(completed["draw_version_id"], first_version_id)
+        self.assertIsNone(non_draw["draw_version_id"])
+
+        second = {
+            str(ids["Alice"]): str(ids["Cara"]),
+            str(ids["Bob"]): str(ids["Dan"]),
+            str(ids["Cara"]): str(ids["Alice"]),
+            str(ids["Dan"]): str(ids["Bob"]),
+        }
+        with patch("backend.exchanges.draw_assignments", return_value=second):
+            self.call(
+                "POST", path + "/redraw", 200, body={
+                    "confirmed": True,
+                    "reason": "A fresh assignment is needed.",
+                    "expected_draw_version_id": first_version_id,
+                },
+            )
+        second_version_id = self.call("GET", path, 200)["active_draw_version_id"]
+        departure = self.call("POST", path + "/dropout", 200, "Dan", {})
+        candidate_id = departure["draw_version_id"]
+        with connect_database(self.database) as connection:
+            events = {
+                row["type"]: row["draw_version_id"]
+                for row in connection.execute(
+                    "SELECT type, draw_version_id FROM exchange_activity "
+                    "WHERE group_id = ? AND type IN "
+                    "('draw_redrawn','draw_invalidated','draw_repair_attempted','draw_pending_approval')",
+                    (group["id"],),
+                )
+            }
+        self.assertEqual(events["draw_redrawn"], second_version_id)
+        self.assertEqual(events["draw_invalidated"], second_version_id)
+        self.assertEqual(events["draw_repair_attempted"], second_version_id)
+        self.assertEqual(events["draw_pending_approval"], candidate_id)
+        self.call("POST", path + f"/draws/{candidate_id}/reject", 200)
+        self.call("POST", path + "/draw", 200, body={})
+        approved_candidate_id = self.pending(path)["draw_version_id"]
+        self.approve(path, approved_candidate_id)
+        with connect_database(self.database) as connection:
+            decisions = {
+                row["type"]: row["draw_version_id"]
+                for row in connection.execute(
+                    "SELECT type, draw_version_id FROM exchange_activity "
+                    "WHERE group_id = ? AND type IN ('draw_rejected','draw_approved')",
+                    (group["id"],),
+                )
+            }
+        self.assertEqual(decisions["draw_rejected"], candidate_id)
+        self.assertEqual(decisions["draw_approved"], approved_candidate_id)
+        activity = self.call("GET", path + "/activity", 200)
+        self.assertTrue(all("draw_version_id" in item for item in activity))
+        self.assertTrue(all("assignments" not in item for item in activity))
+
     def test_ownership_change_during_pending_approval_uses_current_organiser(self):
         path, group, ids = self.create_group()
         self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
@@ -608,6 +736,7 @@ class DrawVersionMigrationTests(unittest.TestCase):
              patch("backend.database.RESTRICTION_FINALISATION_MIGRATION", self.empty_migration), \
              patch("backend.database.GENERAL_REDRAW_MIGRATION", self.empty_migration), \
              patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", self.empty_migration), \
+             patch("backend.database.DRAW_VERSION_ACTIVITY_MIGRATION", self.empty_migration), \
              patch("backend.database.SCHEMA_VERSION", 8):
             initialize_database(self.path)
 
@@ -642,7 +771,7 @@ class DrawVersionMigrationTests(unittest.TestCase):
         initialize_database(self.path)
         initialize_database(self.path)
         with connect_database(self.path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             active = connection.execute(

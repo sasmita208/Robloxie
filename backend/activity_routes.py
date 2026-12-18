@@ -20,6 +20,7 @@ class ActivityEvent(BaseModel):
     participant_id: int | None
     participant_name: str | None
     created_at: datetime
+    draw_version_id: int | None
 
 
 @router.get("/{group_id}/activity", response_model=list[ActivityEvent])
@@ -37,7 +38,7 @@ def get_activity(group_id: GroupID, request: Request, user: CurrentUser):
                        'restriction_request_created', 'restriction_request_cancelled',
                        'redraw_request_created', 'redraw_request_cancelled'
                    ) THEN 'A participant' ELSE actor_name END AS actor_name,
-                   participant_id, participant_name, created_at
+                   participant_id, participant_name, created_at, draw_version_id
             FROM exchange_activity WHERE group_id = ? ORDER BY id
             """,
             (group_id,),

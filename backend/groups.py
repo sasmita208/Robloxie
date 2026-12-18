@@ -62,6 +62,7 @@ class GroupSummary(BaseModel):
     participant_id: int
     invitation_code: str | None
     draw_completed: bool
+    active_draw_version_id: int | None
     restrictions_finalised: bool
     status: ExchangeStatus
     description: str | None
@@ -156,6 +157,7 @@ def budget_amount(cents):
 
 def group_summary(group, user_id):
     is_organiser = group["owner_id"] == user_id
+    status = exchange_status(group)
     return GroupSummary(
         id=group["id"],
         name=group["name"],
@@ -164,9 +166,10 @@ def group_summary(group, user_id):
         is_organiser=is_organiser,
         participant_id=group["participant_id"],
         invitation_code=group["invitation_code"] if is_organiser and invitation_status(group) == "active" else None,
-        draw_completed=exchange_status(group) == "drawn",
+        draw_completed=status == "drawn",
+        active_draw_version_id=group["current_draw_version_id"] if status == "drawn" else None,
         restrictions_finalised=restrictions_finalised(group),
-        status=exchange_status(group),
+        status=status,
         description=group["description"],
         currency=group["currency"],
         time_zone=group["time_zone"],

@@ -194,7 +194,8 @@ class ExchangeTests(unittest.TestCase):
         detail = self.request("GET", path).json()
         detail["participants"] = [{"id": p["id"], "name": p["name"]} for p in detail["participants"]]
         self.assertEqual(detail, {
-            **group, "status": "drawn", "draw_completed": True, "restrictions_finalised": True,
+            **group, "status": "drawn", "draw_completed": True,
+            "active_draw_version_id": 1, "restrictions_finalised": True,
             "participant_count": len(ids),
             "participants": [{"id": pid, "name": PEOPLE[user]} for user, pid in ids.items()],
         })

@@ -103,6 +103,15 @@ class GiftProgress(BaseModel):
     status: GiftProgressStatus
 
 
+class GiftProgressSummary(BaseModel):
+    draw_version_id: int
+    total_assignments: int
+    planning: int
+    purchased: int
+    wrapped: int
+    ready_to_give: int
+
+
 class PendingDraw(BaseModel):
     draw_version_id: int
     status: Literal["pending_approval"]
@@ -323,7 +332,10 @@ def draw(group_id: GroupID, request: Request, user: CurrentUser, data: DrawInput
             connection.execute("ROLLBACK TO draw_attempt")
             connection.execute("RELEASE draw_attempt")
             if status == "needs_repair":
-                event_id = record_activity(connection, group_id, "draw_repair_attempted", user.id)
+                event_id = record_activity(
+                    connection, group_id, "draw_repair_attempted", user.id,
+                    draw_version_id=group["recovery_source_version_id"],
+                )
                 revision = connection.execute(
                     'SELECT draw_revision FROM "groups" WHERE id = ?', (group_id,)
                 ).fetchone()["draw_revision"]
@@ -351,7 +363,9 @@ def draw(group_id: GroupID, request: Request, user: CurrentUser, data: DrawInput
                     """,
                     (draw_version_id, group_id),
                 )
-                event_id = record_activity(connection, group_id, "draw_completed", user.id)
+                event_id = record_activity(
+                    connection, group_id, "draw_completed", user.id, draw_version_id=draw_version_id
+                )
                 notify_active_members(
                     connection,
                     group_id,
@@ -361,7 +375,10 @@ def draw(group_id: GroupID, request: Request, user: CurrentUser, data: DrawInput
                 )
                 result = DrawResult(group_id=group_id, status="drawn")
             else:
-                record_activity(connection, group_id, "draw_repair_attempted", user.id)
+                record_activity(
+                    connection, group_id, "draw_repair_attempted", user.id,
+                    draw_version_id=group["recovery_source_version_id"],
+                )
                 replacement = connection.execute(
                     "SELECT 1 FROM participants WHERE group_id = ? AND active = 1 AND replacement_preparing = 1",
                     (group_id,),
@@ -383,7 +400,10 @@ def draw(group_id: GroupID, request: Request, user: CurrentUser, data: DrawInput
                     """,
                     (draw_version_id, group_id),
                 )
-                event_id = record_activity(connection, group_id, "draw_pending_approval", user.id)
+                event_id = record_activity(
+                    connection, group_id, "draw_pending_approval", user.id,
+                    draw_version_id=draw_version_id,
+                )
                 notify_organiser(
                     connection,
                     group_id,
@@ -392,7 +412,10 @@ def draw(group_id: GroupID, request: Request, user: CurrentUser, data: DrawInput
                     f"group:{group_id}:approval:{draw_version_id}",
                 )
                 if replacement:
-                    record_activity(connection, group_id, "replacement_recovered", user.id)
+                    record_activity(
+                        connection, group_id, "replacement_recovered", user.id,
+                        draw_version_id=draw_version_id,
+                    )
                 result = DrawResult(group_id=group_id, status="pending_approval")
     if failure:
         raise HTTPException(status_code=409, detail=failure) from None
@@ -476,7 +499,9 @@ def general_redraw(
             """,
             (new_version_id, group_id),
         )
-        event_id = record_activity(connection, group_id, "draw_redrawn", user.id)
+        event_id = record_activity(
+            connection, group_id, "draw_redrawn", user.id, draw_version_id=new_version_id
+        )
         notify_active_members(
             connection,
             group_id,
@@ -564,7 +589,10 @@ def approve_draw(group_id: GroupID, draw_version_id: GroupID, request: Request, 
                 """,
                 (group_id,),
             )
-            event_id = record_activity(connection, group_id, "draw_repair_attempted", user.id)
+            event_id = record_activity(
+                connection, group_id, "draw_repair_attempted", user.id,
+                draw_version_id=draw_version_id,
+            )
             revision = connection.execute(
                 'SELECT draw_revision FROM "groups" WHERE id = ?', (group_id,)
             ).fetchone()["draw_revision"]
@@ -603,7 +631,9 @@ def approve_draw(group_id: GroupID, draw_version_id: GroupID, request: Request, 
                 """,
                 (group_id,),
             )
-            event_id = record_activity(connection, group_id, "draw_approved", user.id)
+            event_id = record_activity(
+                connection, group_id, "draw_approved", user.id, draw_version_id=draw_version_id
+            )
             notify_active_members(
                 connection,
                 group_id,
@@ -642,7 +672,9 @@ def reject_draw(group_id: GroupID, draw_version_id: GroupID, request: Request, u
             """,
             (group_id,),
         )
-        event_id = record_activity(connection, group_id, "draw_rejected", user.id)
+        event_id = record_activity(
+            connection, group_id, "draw_rejected", user.id, draw_version_id=draw_version_id
+        )
         notify_organiser(
             connection,
             group_id,
@@ -651,6 +683,46 @@ def reject_draw(group_id: GroupID, draw_version_id: GroupID, request: Request, u
             f"group:{group_id}:repair-after-rejection:{draw_version_id}",
         )
     return DrawResult(group_id=group_id, status="needs_repair")
+
+
+@router.get("/{group_id}/gift-progress/summary", response_model=GiftProgressSummary)
+def gift_progress_summary(group_id: GroupID, request: Request, user: CurrentUser):
+    with connect_database(request.app.state.database_path) as connection:
+        group = organiser_group(
+            connection, user.id, group_id, message="Only the organiser can view gift progress totals."
+        )
+        draw_version_id = group["current_draw_version_id"]
+        if exchange_status(group) != "drawn" or connection.execute(
+            """
+            SELECT 1 FROM draw_versions
+            WHERE group_id = ? AND id = ? AND status = 'active'
+            """,
+            (group_id, draw_version_id),
+        ).fetchone() is None:
+            raise HTTPException(status_code=409, detail="Gift progress is unavailable without an approved draw.")
+
+        counts = {status: 0 for status in ("planning", "purchased", "wrapped", "ready_to_give")}
+        rows = connection.execute(
+            """
+            SELECT COALESCE(gp.status, 'planning') AS status, COUNT(*) AS count
+            FROM draw_version_assignments AS a
+            LEFT JOIN gift_progress AS gp
+              ON gp.group_id = a.group_id
+             AND gp.draw_version_id = a.draw_version_id
+             AND gp.giver_id = a.giver_id
+             AND gp.recipient_id = a.recipient_id
+            WHERE a.group_id = ? AND a.draw_version_id = ?
+            GROUP BY COALESCE(gp.status, 'planning')
+            """,
+            (group_id, draw_version_id),
+        ).fetchall()
+        for row in rows:
+            counts[row["status"]] = row["count"]
+    return GiftProgressSummary(
+        draw_version_id=draw_version_id,
+        total_assignments=sum(counts.values()),
+        **counts,
+    )
 
 
 @router.get("/{group_id}/assignment/progress", response_model=GiftProgress)
@@ -871,7 +943,13 @@ def dropout(group_id: GroupID, request: Request, user: CurrentUser, data: Dropou
             revision = connection.execute(
                 'SELECT draw_revision FROM "groups" WHERE id = ?', (group_id,)
             ).fetchone()["draw_revision"]
-            invalidated_event_id = record_activity(connection, group_id, "draw_invalidated", user.id)
+            invalidated_event_id = record_activity(
+                connection,
+                group_id,
+                "draw_invalidated",
+                user.id,
+                draw_version_id=source_version_id or previous_version_id,
+            )
             notify_active_members(
                 connection,
                 group_id,
@@ -880,7 +958,11 @@ def dropout(group_id: GroupID, request: Request, user: CurrentUser, data: Dropou
                 f"group:{group_id}:draw-invalidated:{revision}",
             )
             event_id = record_activity(
-                connection, group_id, "draw_repair_attempted", user.id
+                connection,
+                group_id,
+                "draw_repair_attempted",
+                user.id,
+                draw_version_id=source_version_id or previous_version_id,
             )
             try:
                 repaired = draw_assignments(
@@ -910,7 +992,8 @@ def dropout(group_id: GroupID, request: Request, user: CurrentUser, data: Dropou
                     (pending_version_id, group_id),
                 )
                 pending_event_id = record_activity(
-                    connection, group_id, "draw_pending_approval", user.id
+                    connection, group_id, "draw_pending_approval", user.id,
+                    draw_version_id=pending_version_id,
                 )
                 notify_organiser(
                     connection,

@@ -240,7 +240,8 @@ class ScheduledReminderMigrationTests(unittest.TestCase):
         stub = folder / "empty.sql"
         stub.touch()
         with patch("backend.database.SCHEMA_VERSION", 13), \
-             patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", stub):
+             patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", stub), \
+             patch("backend.database.DRAW_VERSION_ACTIVITY_MIGRATION", stub):
             initialize_database(path)
         with connect_database(path) as connection:
             connection.executescript(
@@ -261,7 +262,7 @@ class ScheduledReminderMigrationTests(unittest.TestCase):
             )
         initialize_database(path)
         with connect_database(path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(

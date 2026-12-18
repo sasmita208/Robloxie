@@ -21,7 +21,8 @@ RESTRICTION_REQUESTS_MIGRATION = SCHEMA_PATH.parent / "migrations" / "011_restri
 RESTRICTION_FINALISATION_MIGRATION = SCHEMA_PATH.parent / "migrations" / "012_restriction_finalisation.sql"
 GENERAL_REDRAW_MIGRATION = SCHEMA_PATH.parent / "migrations" / "013_general_redraw.sql"
 SCHEDULED_REMINDERS_MIGRATION = SCHEMA_PATH.parent / "migrations" / "014_scheduled_reminders.sql"
-SCHEMA_VERSION = 14
+DRAW_VERSION_ACTIVITY_MIGRATION = SCHEMA_PATH.parent / "migrations" / "015_draw_version_activity.sql"
+SCHEMA_VERSION = 15
 
 
 @contextmanager
@@ -101,6 +102,9 @@ def initialize_database(path=DATABASE_PATH):
         if version < 14:
             connection.executescript(SCHEDULED_REMINDERS_MIGRATION.read_text(encoding="utf-8"))
             connection.execute("PRAGMA user_version = 14")
+        if version < 15:
+            connection.executescript(DRAW_VERSION_ACTIVITY_MIGRATION.read_text(encoding="utf-8"))
+            connection.execute("PRAGMA user_version = 15")
         connection.execute("COMMIT")
 
 

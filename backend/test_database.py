@@ -174,3 +174,72 @@ class DatabaseTests(unittest.TestCase):
             ):
                 with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
                     connection.execute(statement)
+
+    def test_v14_activity_migration_preserves_rows_and_enforces_integrity(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = folder / "version14.sqlite3"
+        empty_migration = folder / "empty.sql"
+        empty_migration.touch()
+        with patch("backend.database.DRAW_VERSION_ACTIVITY_MIGRATION", empty_migration):
+            initialize_database(path)
+        with connect_database(path, write=True) as connection:
+            connection.executescript(
+                """
+                INSERT INTO users (id,name,email,password_hash)
+                    VALUES ('owner','Owner','owner@example.com','hash'),
+                           ('member','Member','member@example.com','hash');
+                INSERT INTO "groups" (id,name,owner_id,invitation_code)
+                    VALUES (1,'Exchange','owner','AAAAAAAAAAAAAAAA'),
+                           (2,'Another exchange','member','BBBBBBBBBBBBBBBB');
+                INSERT INTO participants (id,group_id,user_id)
+                    VALUES (1,1,'owner'),(2,2,'member');
+                INSERT INTO exchange_activity
+                    (id,group_id,type,actor_id,actor_name,created_at)
+                    VALUES (22,1,'exchange_created','owner','Owner',123);
+                PRAGMA user_version = 14;
+                """
+            )
+
+        initialize_database(path)
+        with connect_database(path) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+            event = connection.execute(
+                "SELECT id,group_id,type,actor_id,actor_name,created_at,draw_version_id "
+                "FROM exchange_activity"
+            ).fetchone()
+            self.assertEqual(tuple(event), (22, 1, "exchange_created", "owner", "Owner", 123, None))
+            self.assertIn(
+                "draw_version_id",
+                {row["name"] for row in connection.execute("PRAGMA table_info(exchange_activity)")},
+            )
+            versions = []
+            for group_id in (1, 2):
+                versions.append(
+                    connection.execute(
+                        """
+                        INSERT INTO draw_versions
+                            (group_id,version_number,status,created_at,participant_count,roster_revision)
+                        VALUES (?,1,'active',123,1,0) RETURNING id
+                        """,
+                        (group_id,),
+                    ).fetchone()[0]
+                )
+            connection.execute(
+                "INSERT INTO exchange_activity "
+                "(group_id,type,actor_id,actor_name,created_at,draw_version_id) "
+                "VALUES (1,'draw_completed','owner','Owner',124,?)",
+                (versions[0],),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(
+                    "INSERT INTO exchange_activity "
+                    "(group_id,type,actor_id,actor_name,created_at,draw_version_id) "
+                    "VALUES (1,'draw_completed','owner','Owner',125,?)",
+                    (versions[1],),
+                )

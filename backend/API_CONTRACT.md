@@ -118,6 +118,8 @@ Use the organiser’s current active code. A code contains 16 hexadecimal charac
 | `GET /groups` | **200** with an array of active memberships, sorted by group ID. An account with no active memberships gets `[]`. Each entry is a group summary. |
 | `GET /groups/{group_id}` | **200** with the group summary plus an active `participants` array, sorted by participant ID. |
 
+Every group summary includes nullable `active_draw_version_id`. It is the current approved version ID only while `status` is `drawn`; it is `null` for `open`, `pending_approval`, and `needs_repair`. Archived summaries also return `null` because a disbanded exchange has no active draw.
+
 `participants` has exactly these fields per row.
 
 ```json
@@ -144,13 +146,13 @@ Edit, transfer and disband are organiser-only. PATCH leaves omitted fields as sa
 Example archive summary, also returned on disband and as each archived list entry:
 
 ```json
-{"id":1,"name":"December meetup","description":null,"budget":"850.00","currency":"AUD","exchange_date":"2026-12-22","organiser_id":"52a085ba4de24cafb46a36058d1b250a","archived_at":"2026-12-19T08:30:00Z","archived_by":"52a085ba4de24cafb46a36058d1b250a","status":"disbanded"}
+{"id":1,"name":"December meetup","description":null,"budget":"850.00","currency":"AUD","exchange_date":"2026-12-22","organiser_id":"52a085ba4de24cafb46a36058d1b250a","archived_at":"2026-12-19T08:30:00Z","archived_by":"52a085ba4de24cafb46a36058d1b250a","status":"disbanded","active_draw_version_id":null}
 ```
 
 History adds an `activity` array in saved order. For example:
 
 ```json
-{"activity":[{"id":7,"type":"ownership_transferred","actor_id":"2c057ae45fca4aa487595d699890ad02","actor_name":"Asha Rao","participant_id":11,"participant_name":"Dev Shah","created_at":"2026-12-18T08:30:00Z"}]}
+{"activity":[{"id":7,"type":"ownership_transferred","actor_id":"2c057ae45fca4aa487595d699890ad02","actor_name":"Asha Rao","participant_id":11,"participant_name":"Dev Shah","created_at":"2026-12-18T08:30:00Z","draw_version_id":null}]}
 ```
 
 Event IDs and target participant IDs are integers. Actor IDs are account strings. Target ID and name are nullable. Event types are `exchange_created`, `member_joined`, `member_departed`, `ownership_transferred`, `invitation_regenerated`, `invitation_revoked`, `exchange_disbanded`, `wishlist_completed`, and `restrictions_submitted`. Completion events contain the acting member's identity and timestamp only. Archive responses omit rosters, invitation secrets, wishlist content, restriction selections and assignments. Archived lists and history include current and former members only. Most live routes return **409** to active members on archived groups and **404** to other callers. Dropout also returns **409** to former members of an archived group. Disbanded exchanges accept no further member or draw changes.
@@ -408,9 +410,28 @@ Retry recovery with `POST /groups/{group_id}/draw` and `{}` to use the saved org
 
 The only accepted status values are `planning`, `purchased`, `wrapped`, and `ready_to_give` (labels: Planning, Purchased, Wrapped, Ready to Give). Only an active assigned giver can access their own row; recipient, other members and organiser receive no access to another person's progress. Writes must name the current approved `draw_version_id`. A stale version, pending or invalidated draw, or missing assignment returns **409**. When recovery preserves the exact giver-recipient pair, its progress is preserved. A changed pair starts at `planning`.
 
+The organiser can retrieve aggregate counts without seeing individual records:
+
+| Request | Success and permission |
+| --- | --- |
+| `GET /groups/{group_id}/gift-progress/summary` | **200** aggregate for the current approved draw; organiser only |
+
+```json
+{
+  "draw_version_id": 7,
+  "total_assignments": 4,
+  "planning": 1,
+  "purchased": 1,
+  "wrapped": 1,
+  "ready_to_give": 1
+}
+```
+
+Non-organisers receive **403**. If no active approved draw exists, the endpoint returns **409**. The response has counts only; it never includes giver/recipient identities, assignments, or individual progress records.
+
 ### Activity privacy
 
-Draw lifecycle adds `draw_completed`, `draw_redrawn`, `draw_invalidated`, `draw_repair_attempted`, `draw_pending_approval`, `draw_approved`, `draw_rejected`, and `replacement_recovered` events. Restriction and redraw request lifecycle events are generic; create/cancel activity redacts requester identity in both active and archived feeds. Shared activity and history never include assignments, redraw reasons, request reasons, target identities, restriction selections, wishlist content, or gift progress.
+Draw lifecycle adds `draw_completed`, `draw_redrawn`, `draw_invalidated`, `draw_repair_attempted`, `draw_pending_approval`, `draw_approved`, `draw_rejected`, and `replacement_recovered` events. Each activity event includes nullable `draw_version_id`: draw events reference the relevant source, candidate, or resulting version, while non-draw events return `null`. This is metadata only and never exposes assignment mappings or redraw reasons. Restriction and redraw request lifecycle events are generic; create/cancel activity redacts requester identity in both active and archived feeds. Shared activity and history never include assignments, redraw reasons, request reasons, target identities, restriction selections, wishlist content, or gift progress.
 
 ## Activity and notifications
 
@@ -427,7 +448,8 @@ Draw lifecycle adds `draw_completed`, `draw_redrawn`, `draw_invalidated`, `draw_
     "actor_name": "Asha Rao",
     "participant_id": 11,
     "participant_name": "Dev Shah",
-    "created_at": "2026-12-18T08:30:00Z"
+    "created_at": "2026-12-18T08:30:00Z",
+    "draw_version_id": null
   }
 ]
 ```

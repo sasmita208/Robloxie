@@ -258,6 +258,7 @@ class ActivityNotificationMigrationTests(unittest.TestCase):
              patch("backend.database.RESTRICTION_FINALISATION_MIGRATION", self.empty_migration), \
              patch("backend.database.GENERAL_REDRAW_MIGRATION", self.empty_migration), \
              patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", self.empty_migration), \
+             patch("backend.database.DRAW_VERSION_ACTIVITY_MIGRATION", self.empty_migration), \
              patch("backend.database.SCHEMA_VERSION", 9):
             initialize_database(self.database)
             initialize_database(self.database)
@@ -277,7 +278,7 @@ class ActivityNotificationMigrationTests(unittest.TestCase):
     def test_v9_migration_preserves_activity_and_database_integrity(self):
         initialize_database(self.database)
         with connect_database(self.database) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             event = connection.execute(

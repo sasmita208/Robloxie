@@ -153,9 +153,19 @@ class BackendWorkflowTests(unittest.TestCase):
             self.call("GET", path + "/assignment", 409, name)
         recovered = self.call("POST", path + "/draw", 200, "Sasmita", {}).json()
         self.assertEqual(recovered, {"group_id": int(path.rsplit("/", 1)[1]), "status": "pending_approval"})
+        candidate_id = self.call("GET", path + "/draws/pending", 200, "Sasmita").json()[
+            "draw_version_id"
+        ]
         for name in roster:
             self.call("GET", path + "/assignment", 409, name)
         self.approve_pending(path)
+        with connect_database(self.database_path) as connection:
+            recovered_event = connection.execute(
+                "SELECT draw_version_id FROM exchange_activity "
+                "WHERE group_id = ? AND type = 'replacement_recovered'",
+                (int(path.rsplit("/", 1)[1]),),
+            ).fetchone()
+        self.assertEqual(recovered_event["draw_version_id"], candidate_id)
         self.assertEqual(self.call("GET", path + "/restrictions", 200, "Sasmita").json(), rules)
         self.assert_roster(path, roster, "drawn")
         self.assertCountEqual(roster, RECOVERY_ROSTER)

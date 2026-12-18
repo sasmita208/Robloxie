@@ -90,6 +90,7 @@ class GroupTests(unittest.TestCase):
                 "exchange_date": GROUP["exchange_date"], "is_organiser": True,
                 "participant_id": group["participant_id"], "invitation_code": group["invitation_code"],
                 "draw_completed": False,
+                "active_draw_version_id": None,
                 "restrictions_finalised": False,
                 "status": "open",
                 "description": None, "currency": "INR", "time_zone": "UTC",

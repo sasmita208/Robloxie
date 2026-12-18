@@ -422,6 +422,7 @@ class RestrictionRequestMigrationTests(unittest.TestCase):
              patch("backend.database.RESTRICTION_FINALISATION_MIGRATION", self.empty_migration), \
              patch("backend.database.GENERAL_REDRAW_MIGRATION", self.empty_migration), \
              patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", self.empty_migration), \
+             patch("backend.database.DRAW_VERSION_ACTIVITY_MIGRATION", self.empty_migration), \
              patch("backend.database.SCHEMA_VERSION", 10):
             initialize_database(self.path)
 
@@ -473,7 +474,7 @@ class RestrictionRequestMigrationTests(unittest.TestCase):
         initialize_database(self.path)
         initialize_database(self.path)
         with connect_database(self.path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0], 2)
@@ -508,13 +509,14 @@ class RestrictionRequestMigrationTests(unittest.TestCase):
     def test_v12_general_redraw_migration_preserves_activity_notifications_and_draws(self):
         self.seed_v10_data()
         with patch("backend.database.GENERAL_REDRAW_MIGRATION", self.empty_migration), \
-             patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", self.empty_migration):
+             patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", self.empty_migration), \
+             patch("backend.database.DRAW_VERSION_ACTIVITY_MIGRATION", self.empty_migration):
             initialize_database(self.path)
         with connect_database(self.path, write=True) as connection:
             connection.execute("PRAGMA user_version = 12")
         initialize_database(self.path)
         with connect_database(self.path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(
@@ -538,7 +540,8 @@ class RestrictionRequestMigrationTests(unittest.TestCase):
     def test_failed_v13_migration_rolls_back_schema_and_preserves_rows(self):
         self.seed_v10_data()
         with patch("backend.database.GENERAL_REDRAW_MIGRATION", self.empty_migration), \
-             patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", self.empty_migration):
+             patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", self.empty_migration), \
+             patch("backend.database.DRAW_VERSION_ACTIVITY_MIGRATION", self.empty_migration):
             initialize_database(self.path)
         with connect_database(self.path, write=True) as connection:
             connection.execute("PRAGMA user_version = 12")

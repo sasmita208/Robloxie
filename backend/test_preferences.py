@@ -365,6 +365,7 @@ class PreferenceDatabaseAndAlgorithmTests(unittest.TestCase):
              patch("backend.database.RESTRICTION_FINALISATION_MIGRATION", stub), \
              patch("backend.database.GENERAL_REDRAW_MIGRATION", stub), \
              patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", stub), \
+             patch("backend.database.DRAW_VERSION_ACTIVITY_MIGRATION", stub), \
              patch("backend.database.SCHEMA_VERSION", 7):
             initialize_database(path)
         with connect_database(path) as connection:
@@ -384,7 +385,7 @@ class PreferenceDatabaseAndAlgorithmTests(unittest.TestCase):
         initialize_database(path)
         initialize_database(path)
         with connect_database(path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             for table, (columns, rows) in original.items():

@@ -3,19 +3,25 @@
 from backend.exchange_settings import utc_now
 
 
-def record_activity(connection, group_id, event_type, actor_id, participant_id=None):
+def record_activity(
+    connection, group_id, event_type, actor_id, participant_id=None, draw_version_id=None
+):
     result = connection.execute(
         """
         INSERT INTO exchange_activity (
-            group_id, type, actor_id, actor_name, participant_id, participant_name, created_at
+            group_id, type, actor_id, actor_name, participant_id, participant_name,
+            created_at, draw_version_id
         )
-        SELECT ?, ?, u.id, u.name, p.id, member.name, ?
+        SELECT ?, ?, u.id, u.name, p.id, member.name, ?, ?
         FROM users AS u
         LEFT JOIN participants AS p ON p.group_id = ? AND p.id = ?
         LEFT JOIN users AS member ON member.id = p.user_id
         WHERE u.id = ?
         """,
-        (group_id, event_type, int(utc_now().timestamp()), group_id, participant_id, actor_id),
+        (
+            group_id, event_type, int(utc_now().timestamp()), draw_version_id,
+            group_id, participant_id, actor_id,
+        ),
     )
     if result.rowcount != 1:
         raise RuntimeError("Activity event could not be recorded.")
