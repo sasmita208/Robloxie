@@ -1,14 +1,13 @@
 import { useState } from 'react'
-import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { Button, Field, Notice } from '../components/UI.jsx'
 import { useAuth } from '../context/useAuth.js'
+import { postLoginPath } from '../utils/authNavigation.js'
 
 export default function Auth({ mode = 'login' }) {
   const isSignup = mode === 'signup'
   const { signup, login } = useAuth()
-  const location = useLocation()
   const navigate = useNavigate()
-  const returnTo = location.state?.returnTo || '/dashboard'
   const [error, setError] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [showConfirm, setShowConfirm] = useState(false)
@@ -23,7 +22,7 @@ export default function Auth({ mode = 'login' }) {
     if (isSignup && password !== confirm) return setError('Those passwords do not match. Give it another try.')
     try {
       await (isSignup ? signup : login)({ name, email, password })
-      navigate(returnTo, { replace: true })
+      navigate(postLoginPath(), { replace: true, state: null })
     }
     catch (err) { setError(err.message) }
   }
@@ -33,5 +32,5 @@ export default function Auth({ mode = 'login' }) {
       <label className="field"><span>Password</span><div className="password-wrap"><input name="password" type={showPassword ? 'text' : 'password'} autoComplete={isSignup ? 'new-password' : 'current-password'} placeholder={isSignup ? 'At least 8 characters' : 'Your password'} minLength={isSignup ? 8 : 1} required/><button type="button" className="show-password" onClick={() => setShowPassword(!showPassword)}>{showPassword ? 'Hide' : 'Show'}</button></div>{isSignup && <small>At least 8 characters. The demo checks your password but is not secure production sign-in.</small>}</label>
       {isSignup && <label className="field"><span>Confirm password</span><div className="password-wrap"><input name="confirm" type={showConfirm ? 'text' : 'password'} autoComplete="new-password" placeholder="Type it again" required/><button type="button" className="show-password" onClick={() => setShowConfirm(!showConfirm)}>{showConfirm ? 'Hide' : 'Show'}</button></div></label>}
       {error && <Notice>{error}</Notice>}<Button type="submit" className="button-wide">{isSignup ? 'Create my account' : 'Log in'} <span>↗</span></Button></form>
-    <p className="auth-switch">{isSignup ? 'Already have an account?' : 'New to Secret Santa, Sorted?'} <Link to={isSignup ? '/login' : '/signup'} state={{ returnTo }}>{isSignup ? 'Log in' : 'Create an account'}</Link></p></section>
+    <p className="auth-switch">{isSignup ? 'Already have an account?' : 'New to Secret Santa, Sorted?'} <Link to={isSignup ? '/login' : '/signup'}>{isSignup ? 'Log in' : 'Create an account'}</Link></p></section>
 }

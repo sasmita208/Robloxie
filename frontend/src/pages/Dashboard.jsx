@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
 import { PageTitle } from '../components/UI.jsx'
+import { SeasonalIllustration, SeasonalNote } from '../components/SeasonalIllustrations.jsx'
 import { money } from '../utils/format.js'
 import { useAuth } from '../context/useAuth.js'
 import { listForUser } from '../services/exchanges.js'
@@ -9,7 +10,7 @@ export default function Dashboard() {
   const exchanges = listForUser(user.id)
   return <>
     <div className="dashboard-welcome">
-      <PageTitle eyebrow="YOUR GIVING SEASON" title={`Hello, ${user.name}.`} detail="Your holiday plans, all sorted in one happy place." />
+      <div className="dashboard-welcome-copy"><PageTitle eyebrow="YOUR GIVING SEASON" title={`Hello, ${user.name}.`} detail="Your holiday plans, all sorted in one happy place." /><SeasonalNote motif="pine" className="dashboard-seasonal-note">A little planning makes more room for holiday magic.</SeasonalNote></div>
       <div className="dashboard-actions"><Link className="button button-primary" to="/exchange/create">＋ Create exchange</Link><Link className="button button-secondary" to="/exchange/join">Join with a code</Link></div>
     </div>
     <div className="section-heading"><div><span className="eyebrow">THE GOOD GIVING</span><h2>Your exchanges <span className="count-pill">{exchanges.length}</span></h2></div></div>
@@ -22,7 +23,7 @@ export default function Dashboard() {
         <div className="exchange-meta">{disbanded ? <span>Closed <b>{new Date(exchange.disbandedAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}</b></span> : <><span>Budget <b>{money(exchange.budget, exchange.currency)}</b></span><span>{exchange.date ? new Date(`${exchange.date}T12:00:00`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Date to be decided'}</span></>}</div>
         <span className="card-arrow">{disbanded ? 'View history →' : 'Open exchange →'}</span>
       </Link>
-    })}</div> : <div className="empty-state"><span className="empty-icon">✳</span><h3>Your first exchange starts here</h3><p>Create an exchange for your group, or join one with an invite code.</p><div><Link className="button button-primary" to="/exchange/create">Create an exchange</Link><Link className="text-link" to="/exchange/join">I have an invite code →</Link></div></div>}
-    <div className="demo-callout"><span>✦</span><p><b>Want to try joining?</b> Use invite code <code>SANTA25</code> for the sample exchange.</p><Link to="/exchange/join">Join it →</Link></div>
+    })}</div> : <div className="empty-state seasonal-empty-state"><SeasonalIllustration motif="teddy" className="seasonal-empty-illustration"/><h3>Your first exchange starts here</h3><p>Create an exchange for your group, or join one with an invite code.</p><div><Link className="button button-primary" to="/exchange/create">Create an exchange</Link><Link className="text-link" to="/exchange/join">I have an invite code →</Link></div></div>}
+    <aside className="holiday-tip"><span className="holiday-tip-sparkle" aria-hidden="true">✦</span><div><strong>A little holiday tip</strong><p><b>Good gifts start with good hints.</b> Add a few ideas to your wishlist so your Secret Santa knows what would make you smile!</p></div></aside>
   </>
 }

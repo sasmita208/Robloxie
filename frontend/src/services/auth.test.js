@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
 import { getProfileById, getSession, login, logout, register, updateProfile } from './auth.js'
+import { postLoginPath } from '../utils/authNavigation.js'
 
 const data = new Map()
 globalThis.window = {
@@ -18,6 +19,11 @@ async function createAccount() {
 }
 
 describe('demo authentication', () => {
+  it('always sends a successful login to the dashboard, ignoring stale exchange return paths', () => {
+    assert.equal(postLoginPath('/exchange/old-piper-exchange'), '/dashboard')
+    assert.equal(postLoginPath('/exchange/join?code=WINTER25'), '/dashboard')
+  })
+
   it('accepts the correct password and persists the profile session', async () => {
     const created = await createAccount()
     logout()

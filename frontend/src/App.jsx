@@ -6,7 +6,9 @@ import Dashboard from './pages/Dashboard.jsx'
 import ExchangeOverview from './pages/ExchangeOverview.jsx'
 import { CreateExchange, JoinExchange } from './pages/ExchangeForms.jsx'
 import Home from './pages/Home.jsx'
+import Notifications from './pages/Notifications.jsx'
 import Profile from './pages/Profile.jsx'
+import Reminders from './pages/Reminders.jsx'
 
 export default function App() {
   return <AuthProvider><Routes>
@@ -17,7 +19,9 @@ export default function App() {
     </Route>
     <Route element={<ProtectedRoute />}><Route element={<AppShell />}>
       <Route path="/dashboard" element={<Dashboard />} />
+      <Route path="/notifications" element={<Notifications />} />
       <Route path="/profile" element={<Profile />} />
+      <Route path="/reminders" element={<Reminders />} />
       <Route path="/exchange/create" element={<CreateExchange />} />
       <Route path="/exchange/join" element={<JoinExchange />} />
       <Route path="/exchange/:id" element={<ExchangeOverview />} />
