@@ -34,9 +34,25 @@ class ExchangeManagementTests(unittest.TestCase):
             self.headers[name] = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     def request(self, method, path, user="owner", body=None):
+        self.finalise_before_draw(method, path, user)
         options = {"json": body} if body is not None else {}
         return self.client.request(method, path, headers=self.headers.get(user), **options)
 
+    def finalise_before_draw(self, method, path, user):
+        if method != "POST" or not (path.endswith("/draw") or path.endswith("/approve")):
+            return
+        group_path = path.split("/draws/")[0] if path.endswith("/approve") else path[:-5]
+        headers = self.headers.get(user)
+        summary = self.client.get(group_path, headers=headers)
+        if summary.status_code != 200:
+            return
+        group = summary.json()
+        if (
+            group["is_organiser"]
+            and not group["restrictions_finalised"]
+            and group["status"] in {"open", "needs_repair", "pending_approval"}
+        ):
+            self.client.post(group_path + "/restrictions/finalise", headers=headers)
     def group(self, **data):
         response = self.request("POST", "/groups", body={
             "name": "December gifts", "budget": "20.00", "exchange_date": "2031-12-20", **data,

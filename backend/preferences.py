@@ -222,12 +222,24 @@ class CompletionRoster(BaseModel):
 def active_directional_pairs(connection, group_id):
     rows = connection.execute(
         """
-        SELECT r.giver_id, r.recipient_id FROM personal_restrictions AS r
-        JOIN participants AS giver ON giver.group_id = r.group_id AND giver.id = r.giver_id
-        JOIN participants AS recipient ON recipient.group_id = r.group_id AND recipient.id = r.recipient_id
-        WHERE r.group_id = ? AND giver.active = 1 AND recipient.active = 1
+        SELECT giver_id, recipient_id
+        FROM (
+            SELECT r.giver_id, r.recipient_id FROM personal_restrictions AS r
+            JOIN participants AS giver ON giver.group_id = r.group_id AND giver.id = r.giver_id
+            JOIN participants AS recipient ON recipient.group_id = r.group_id AND recipient.id = r.recipient_id
+            WHERE r.group_id = ? AND giver.active = 1 AND recipient.active = 1
+            UNION
+            SELECT r.requester_id, r.target_id FROM restriction_requests AS r
+            JOIN participants AS requester
+                ON requester.group_id = r.group_id AND requester.id = r.requester_id
+            JOIN participants AS target
+                ON target.group_id = r.group_id AND target.id = r.target_id
+            WHERE r.group_id = ? AND r.status = 'approved' AND r.behavior = 'directional'
+              AND requester.active = 1 AND target.active = 1
+        )
+        ORDER BY giver_id, recipient_id
         """,
-        (group_id,),
+        (group_id, group_id),
     )
     return [(str(row["giver_id"]), str(row["recipient_id"])) for row in rows]
 
@@ -273,22 +285,10 @@ def save_personal_restrictions(group_id: GroupID, data: PersonalRestrictionInput
         current = own_restrictions(connection, group_id, participant_id)
         if selected == set(current.excluded_participant_ids):
             return current
-        connection.execute(
-            """
-            DELETE FROM personal_restrictions WHERE group_id = ? AND giver_id = ?
-                AND recipient_id IN (SELECT id FROM participants WHERE group_id = ? AND active = 1)
-            """,
-            (group_id, participant_id, group_id),
+        raise HTTPException(
+            status_code=409,
+            detail="Direct restriction updates are deprecated. Submit a restriction request for organiser approval.",
         )
-        connection.executemany(
-            "INSERT INTO personal_restrictions (group_id, giver_id, recipient_id) VALUES (?, ?, ?)",
-            [(group_id, participant_id, recipient_id) for recipient_id in sorted(selected)],
-        )
-        connection.execute("UPDATE participants SET restrictions_submitted_at = NULL WHERE id = ?", (participant_id,))
-        connection.execute(
-            'UPDATE "groups" SET draw_revision = draw_revision + 1 WHERE id = ?', (group_id,)
-        )
-        return PersonalRestrictions(excluded_participant_ids=sorted(selected), submitted_at=None)
 
 
 @router.post("/{group_id}/restrictions/me/submit", response_model=PersonalRestrictions)

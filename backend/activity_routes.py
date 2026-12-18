@@ -15,8 +15,8 @@ router = APIRouter(prefix="/groups", tags=["Activity"])
 class ActivityEvent(BaseModel):
     id: int
     type: str
-    actor_id: str
-    actor_name: str
+    actor_id: str | None
+    actor_name: str | None
     participant_id: int | None
     participant_name: str | None
     created_at: datetime
@@ -28,7 +28,16 @@ def get_activity(group_id: GroupID, request: Request, user: CurrentUser):
         member_group(connection, user.id, group_id)
         rows = connection.execute(
             """
-            SELECT id, type, actor_id, actor_name, participant_id, participant_name, created_at
+            SELECT id, type,
+                   CASE WHEN type IN (
+                       'restriction_request_created', 'restriction_request_cancelled',
+                       'redraw_request_created', 'redraw_request_cancelled'
+                   ) THEN NULL ELSE actor_id END AS actor_id,
+                   CASE WHEN type IN (
+                       'restriction_request_created', 'restriction_request_cancelled',
+                       'redraw_request_created', 'redraw_request_cancelled'
+                   ) THEN 'A participant' ELSE actor_name END AS actor_name,
+                   participant_id, participant_name, created_at
             FROM exchange_activity WHERE group_id = ? ORDER BY id
             """,
             (group_id,),

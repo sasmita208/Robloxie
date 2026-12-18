@@ -64,8 +64,8 @@ class ArchivedGroup(BaseModel):
 class ActivityEvent(BaseModel):
     id: int
     type: str
-    actor_id: str
-    actor_name: str
+    actor_id: str | None
+    actor_name: str | None
     participant_id: int | None
     participant_name: str | None
     created_at: datetime
@@ -117,7 +117,7 @@ def update_group(group_id: GroupID, data: UpdateGroup, request: Request, user: C
             UPDATE "groups" SET name = :name, description = :description, budget_cents = :budget_cents,
                 currency = :currency, exchange_date = :exchange_date, time_zone = :time_zone,
                 wishlist_deadline = :wishlist_deadline, restrictions_deadline = :restrictions_deadline,
-                draw_deadline = :draw_deadline
+                draw_deadline = :draw_deadline, gift_preparation_deadline = :gift_preparation_deadline
             WHERE id = :id
             """,
             settings,
@@ -184,7 +184,16 @@ def archived_history(group_id: GroupID, request: Request, user: CurrentUser):
             raise HTTPException(status_code=404, detail="Archived exchange not found.")
         events = connection.execute(
             """
-            SELECT id, type, actor_id, actor_name, participant_id, participant_name, created_at
+            SELECT id, type,
+                   CASE WHEN type IN (
+                       'restriction_request_created', 'restriction_request_cancelled',
+                       'redraw_request_created', 'redraw_request_cancelled'
+                   ) THEN NULL ELSE actor_id END AS actor_id,
+                   CASE WHEN type IN (
+                       'restriction_request_created', 'restriction_request_cancelled',
+                       'redraw_request_created', 'redraw_request_cancelled'
+                   ) THEN 'A participant' ELSE actor_name END AS actor_name,
+                   participant_id, participant_name, created_at
             FROM exchange_activity WHERE group_id = ? ORDER BY id
             """,
             (group_id,),

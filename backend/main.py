@@ -1,5 +1,6 @@
 """Run the local Secret Santa API."""
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -17,6 +18,9 @@ from backend.notifications import router as notifications_router
 from backend.preferences import router as preferences_router
 from backend.profile_photos import AvatarUploadLimit
 from backend.profiles import router as profiles_router
+from backend.reminder_scheduler import run_reminder_scheduler
+from backend.redraw_requests import router as redraw_requests_router
+from backend.restriction_requests import router as restriction_requests_router
 
 
 def create_app(database_path=DATABASE_PATH, jwt_secret_path=JWT_SECRET_PATH, *, photo_directory=None):
@@ -25,7 +29,18 @@ def create_app(database_path=DATABASE_PATH, jwt_secret_path=JWT_SECRET_PATH, *, 
     async def lifespan(app: FastAPI):
         app.state.jwt_secret = load_jwt_secret(jwt_secret_path)
         initialize_database(database_path)
-        yield
+        stop_event = asyncio.Event()
+        scheduler = asyncio.create_task(
+            run_reminder_scheduler(database_path, stop_event),
+            name="secret-santa-reminder-scheduler",
+        )
+        app.state.reminder_scheduler_stop = stop_event
+        app.state.reminder_scheduler_task = scheduler
+        try:
+            yield
+        finally:
+            stop_event.set()
+            await scheduler
 
     app = FastAPI(title="Robloxie Secret Santa API", lifespan=lifespan)
     app.state.database_path = database_path
@@ -70,6 +85,8 @@ def create_app(database_path=DATABASE_PATH, jwt_secret_path=JWT_SECRET_PATH, *, 
     app.include_router(activity_router)
     app.include_router(groups_router)
     app.include_router(preferences_router)
+    app.include_router(restriction_requests_router)
+    app.include_router(redraw_requests_router)
     app.include_router(exchanges_router)
     app.include_router(notifications_router)
     return app

@@ -17,7 +17,11 @@ EXCHANGE_MANAGEMENT_MIGRATION = SCHEMA_PATH.parent / "migrations" / "007_exchang
 PARTICIPANT_PREFERENCES_MIGRATION = SCHEMA_PATH.parent / "migrations" / "008_participant_preferences.sql"
 DRAW_VERSIONS_MIGRATION = SCHEMA_PATH.parent / "migrations" / "009_draw_versions.sql"
 NOTIFICATIONS_MIGRATION = SCHEMA_PATH.parent / "migrations" / "010_notifications.sql"
-SCHEMA_VERSION = 10
+RESTRICTION_REQUESTS_MIGRATION = SCHEMA_PATH.parent / "migrations" / "011_restriction_requests.sql"
+RESTRICTION_FINALISATION_MIGRATION = SCHEMA_PATH.parent / "migrations" / "012_restriction_finalisation.sql"
+GENERAL_REDRAW_MIGRATION = SCHEMA_PATH.parent / "migrations" / "013_general_redraw.sql"
+SCHEDULED_REMINDERS_MIGRATION = SCHEMA_PATH.parent / "migrations" / "014_scheduled_reminders.sql"
+SCHEMA_VERSION = 14
 
 
 @contextmanager
@@ -84,7 +88,19 @@ def initialize_database(path=DATABASE_PATH):
             connection.execute("PRAGMA user_version = 9")
         if version < 10:
             connection.executescript(NOTIFICATIONS_MIGRATION.read_text(encoding="utf-8"))
-            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            connection.execute("PRAGMA user_version = 10")
+        if version < 11:
+            connection.executescript(RESTRICTION_REQUESTS_MIGRATION.read_text(encoding="utf-8"))
+            connection.execute("PRAGMA user_version = 11")
+        if version < 12:
+            connection.executescript(RESTRICTION_FINALISATION_MIGRATION.read_text(encoding="utf-8"))
+            connection.execute("PRAGMA user_version = 12")
+        if version < 13:
+            connection.executescript(GENERAL_REDRAW_MIGRATION.read_text(encoding="utf-8"))
+            connection.execute("PRAGMA user_version = 13")
+        if version < 14:
+            connection.executescript(SCHEDULED_REMINDERS_MIGRATION.read_text(encoding="utf-8"))
+            connection.execute("PRAGMA user_version = 14")
         connection.execute("COMMIT")
 
 

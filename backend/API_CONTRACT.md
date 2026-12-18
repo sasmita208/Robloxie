@@ -57,6 +57,7 @@ Login creates a 30-minute server-side session. Logout revokes only the session a
   "currency": "INR",
   "time_zone": "Asia/Kolkata",
   "wishlist_deadline": "2026-12-17",
+  "gift_preparation_deadline": "2026-12-19",
   "restrictions_deadline": "2026-12-17",
   "draw_deadline": "2026-12-18"
 }
@@ -64,7 +65,7 @@ Login creates a 30-minute server-side session. Logout revokes only the session a
 
 The name is trimmed and must have 1–100 characters. The budget accepts a decimal string or JSON number from `0.01` through `999999.99`, with at most two decimal places. The exchange date must be a valid calendar date in `YYYY-MM-DD` format.
 
-The optional description is trimmed and limited to 240 characters. Supported currencies are `INR`, `USD`, `GBP`, `EUR`, and `AUD`. New groups default to `INR` and `UTC`. Time zones use IANA names such as `Asia/Kolkata`. All deadlines are optional calendar dates on or before the event date. When a draw deadline is set, wishlist and restriction deadlines must also be on or before it. Each deadline includes the entire date in the exchange’s time zone. Afterward, wishlist writes, organiser restriction writes, and the initial draw return **409**, respectively. Reading remains available to authorized members and recovery can proceed after the draw deadline.
+The optional description is trimmed and limited to 240 characters. Supported currencies are `INR`, `USD`, `GBP`, `EUR`, and `AUD`. New groups default to `INR` and `UTC`. Time zones use IANA names such as `Asia/Kolkata`. Wishlist, gift-preparation, restriction and draw deadlines are optional calendar dates on or before the event date. When a draw deadline is set, wishlist, gift-preparation and restriction deadlines must also be on or before it. Each deadline includes the entire date in the exchange’s time zone. Afterward, wishlist writes, organiser restriction writes, and the initial draw return **409**, respectively. Reading remains available to authorized members and recovery can proceed after the draw deadline.
 
 **201** returns the group summary. The creator is already a participant and the organiser.
 
@@ -78,11 +79,13 @@ The optional description is trimmed and limited to 240 characters. Supported cur
   "participant_id": 10,
   "invitation_code": "ABCDEF0123456789",
   "draw_completed": false,
+  "restrictions_finalised": false,
   "status": "open",
   "description": "Bring your gift to the December meetup",
   "currency": "INR",
   "time_zone": "Asia/Kolkata",
   "wishlist_deadline": "2026-12-17",
+  "gift_preparation_deadline": "2026-12-19",
   "restrictions_deadline": "2026-12-17",
   "draw_deadline": "2026-12-18",
   "organiser_id": "2c057ae45fca4aa487595d699890ad02",
@@ -95,6 +98,8 @@ Group and participant IDs are positive integers. `participant_id` is the current
 `organiser_id` is an account ID string. `participant_count` counts active participants. Migrated groups keep `null` currency and deadlines until set.
 
 Use `status` to decide what to display. `open` is ready for a first draw, `drawn` has current approved assignments, `pending_approval` has a candidate but no available assignments, `needs_repair` hides assignments until another recovery attempt, and `disbanded` is archived. The compatibility field `draw_completed` is true only while a current approved draw is active.
+
+`restrictions_finalised` is true only after the organiser explicitly finalises the current roster and effective restrictions. It is not inferred from the absence of pending requests. Roster, effective restriction, or restriction-request changes clear finalisation.
 
 ### Join a group
 
@@ -128,7 +133,7 @@ In both responses, `invitation_code` is visible only to the organiser while the 
 
 | Request | Example body | Success |
 | --- | --- | --- |
-| `PATCH /groups/{group_id}` | `{"name":"December meetup","description":null,"budget":"850.00","currency":"AUD","exchange_date":"2026-12-22","time_zone":"Australia/Sydney","wishlist_deadline":null,"restrictions_deadline":"2026-12-18","draw_deadline":"2026-12-19"}` | **200** with the saved group summary |
+| `PATCH /groups/{group_id}` | `{"name":"December meetup","description":null,"budget":"850.00","currency":"AUD","exchange_date":"2026-12-22","time_zone":"Australia/Sydney","wishlist_deadline":null,"gift_preparation_deadline":"2026-12-20","restrictions_deadline":"2026-12-18","draw_deadline":"2026-12-19"}` | **200** with the saved group summary |
 | `POST /groups/{group_id}/ownership` | `{"organiser_participant_id":11}` | **200** with the group summary from the former organiser’s perspective |
 | `POST /groups/{group_id}/disband` | No body | **200** with the archived summary |
 | `GET /groups/archived` | No body | **200** with an array of archived summaries, newest first, or `[]` |
@@ -228,16 +233,24 @@ Active members may read each other's wishlists. Every write targets the caller's
 {"pairs":[[10,11]]}
 ```
 
-Each pair blocks gifts in both directions. Self-pairs, reversed duplicates, and IDs outside the group return **422**. Sending `{"pairs":[]}` clears the list before the draw. After the draw, PUT returns **409**.
+Each pair blocks gifts in both directions. Self-pairs, reversed duplicates, and IDs outside the group return **422**. Sending `{"pairs":[]}` clears the list while the group is `open` or `needs_repair`. Changes are allowed during `needs_repair` so the organiser can configure recovery. PUT returns **409** while a draw is active or awaiting approval.
 
 `GET /groups/{group_id}/restrictions` returns **200** with the same `pairs` format, including after the draw. The response includes only pairs between active participants. A group member who is not the organiser receives **403** for either restriction request.
+
+### Restriction finalisation
+
+| Request | JSON body | Success |
+| --- | --- | --- |
+| `POST /groups/{group_id}/restrictions/finalise` | None | **200** with `{"finalised":true,"finalised_at":"2026-12-18T08:30:00Z"}`; organiser only |
+
+Finalisation is an explicit action; an empty request queue does not finalise restrictions automatically. Pending restriction requests return **409** until decided or cancelled. The route is available in `open`, `needs_repair`, and `pending_approval`. Finalising is idempotent while the effective rules and roster remain unchanged. A roster, effective-rule, or restriction-request change invalidates the stored finalisation. Initial draws, recovery retries, and approval of a repaired candidate require current finalisation. Already-active valid draws migrated from earlier schemas are backfilled as finalised.
 
 ### Private directional restrictions
 
 | Request relative to `/groups/{group_id}` | JSON body | Success |
 | --- | --- | --- |
 | `GET /restrictions/me` | None | **200** with the caller's own list and submission timestamp |
-| `PUT /restrictions/me` | `{"excluded_participant_ids":[11]}` | **200** with the saved list and submission timestamp |
+| `PUT /restrictions/me` | `{"excluded_participant_ids":[11]}` | **200** only when the submitted list exactly matches the existing legacy list; otherwise **409** |
 | `POST /restrictions/me/submit` | None | **200** with the caller's submitted list |
 | `GET /restrictions/completion` | None | **200** with active participant IDs and status, organiser only |
 
@@ -249,11 +262,35 @@ Each pair blocks gifts in both directions. Self-pairs, reversed duplicates, and 
 {"participants":[{"participant_id":10,"status":"submitted"},{"participant_id":11,"status":"not_submitted"}]}
 ```
 
-If participant 10 selects participant 11, this blocks 10 giving to 11. The reverse remains eligible unless a separate rule blocks it. Use active same-exchange participant IDs. Self, duplicate, departed, and cross-exchange IDs return **422**. PUT replaces the active selections. Changing them clears `submitted_at`; saving the same selections preserves it. GET omits targets who have departed. Existing stored rows referring to departed members remain in the database and are excluded from matching.
+Existing participant-selected rows remain effective directional constraints and are preserved for compatibility. The legacy PUT route is now read-only: while personal restriction writes are otherwise open, an identical list is an idempotent **200**; any attempted change returns **409** and does not change stored rows or finalisation. The normal restriction deadline and active-draw lock still apply, including to no-op PUTs. This endpoint cannot create new matching constraints without organiser approval. Use the restriction-request workflow to propose new constraints. GET omits targets who have departed; retained historical rows remain excluded from matching.
 
-Submitting `[]` counts as complete, including when the member never made a PUT request. Repeated submission preserves the timestamp and records no additional event. Draws use saved selections including unsubmitted ones, so a private selection is respected even if the member forgets to submit. Submission tracks readiness without gating the initial draw. Only the caller can retrieve their selections. The organiser's completion response and activity records omit the selections and their count.
+Submitting `[]` counts as complete, including when the member has no legacy selections. Repeated submission preserves the timestamp and records no additional event. Existing selections remain effective even if they were not submitted. Submission status is separate from organiser restriction finalisation. Only the caller can retrieve legacy selections. The organiser's completion response and shared activity omit selections and counts.
 
-Wishlist writes and completion are blocked after the wishlist deadline. Personal restriction writes and submission are blocked after the restriction deadline and while a draw is active or pending approval. During `needs_repair`, existing members can update their own restrictions within the deadline. An approved replacement who joins during `needs_repair` can edit and complete their own wishlist, and edit and submit their own restrictions even after the deadlines. The exception ends on recovery, withdrawal, or disbanding. Other members' deadlines stay in force. The replacement starts with empty preferences. The exception marker is written at join and applies to replacement joins from schema version 8 onward.
+Wishlist writes and completion are blocked after the wishlist deadline. Legacy restriction submission is blocked after the restriction deadline and while a draw is active or pending approval. New restriction proposals use the request endpoint and require organiser approval. Approved replacements can prepare their own wishlist and restriction requests during repair after the original deadlines; they do not inherit departed members' private data.
+
+### Restriction requests
+
+Participants can privately ask the organiser to restrict a draw against another active participant:
+
+| Request relative to `/groups/{group_id}` | JSON body | Success |
+| --- | --- | --- |
+| `POST /restriction-requests` | `{"target_participant_id":11,"reason":"Optional explanation"}` | **201** with the caller's pending request |
+| `GET /restriction-requests/mine` | None | **200** with the caller's pending requests only |
+| `GET /restriction-requests` | None | **200** with all requests and reasons; organiser only |
+| `PATCH /restriction-requests/{request_id}` | `{"decision":"approve","behavior":"directional"}` or `{"decision":"reject"}` | **200** with the decision; organiser only |
+| `DELETE /restriction-requests/{request_id}` | None | **204** when the caller cancels their own pending request |
+
+Creation returns:
+
+```json
+{"id":31,"target_participant_id":11,"target_name":"Dev Shah","reason":"Optional explanation","status":"pending","created_at":"2026-12-18T08:30:00Z"}
+```
+
+The organiser list returns `{"requests":[{"id":31,"requester_participant_id":10,"requester_name":"Asha Rao","target_participant_id":11,"target_name":"Dev Shah","reason":"Optional explanation","status":"pending","behavior":null,"created_at":"2026-12-18T08:30:00Z","decided_at":null}]}`. The caller's `/mine` response uses the creation shape in `{"requests":[...]}` and never includes another participant's requests or decisions. Request statuses are `pending`, `approved`, `rejected`, and `cancelled`; only approved requests have a non-null `behavior`. A reason is optional, trimmed, and limited to 500 characters; blank text becomes `null`. Self, inactive, or cross-exchange targets return **422**. A duplicate pending request for the same requester and target returns **409**. Request creation and cancellation are blocked by the restriction deadline and while assignments are active. A participant who departs has their pending requests automatically cancelled.
+
+The organiser must approve or reject every pending request before finalising restrictions; otherwise finalisation returns **409**. Approval requires `behavior` to be either `directional` or `bidirectional`. Directional approval blocks only the requester from drawing the target. Bidirectional approval blocks both directions. Rejection and cancellation do not affect matching. Approved requests remain stored separately from grandfathered personal restrictions and organiser-entered forbidden pairs; matching combines all approved constraints with both existing restriction types. An impossible combined draw returns **409**. Requests cannot be created, cancelled, approved or rejected while a draw is active or awaiting approval. During `needs_repair`, the organiser can resolve requests and change organiser pairs, then must explicitly finalise again. The organiser can review request history after a draw, but cannot change finalised requests.
+
+Only the request owner can list or cancel their pending requests. Only the organiser can list all requests, including reasons, and decide them. Requesters receive account-private `restriction_request_approved` or `restriction_request_rejected` notifications. The organiser receives `restriction_request_received`. Shared activity records only the request lifecycle event and redacts the requester identity; it omits reasons, target IDs and restriction selections. Notifications contain no request details.
 
 ## Draw versions, assignment, and dropout
 
@@ -261,13 +298,39 @@ Exchange `status` is `open`, `drawn`, `pending_approval`, `needs_repair`, or `di
 
 ### Initial draw
 
-`POST /groups/{group_id}/draw` accepts an empty body or `{}`. Only the organiser can draw. The randomized backtracking matcher prevents self-assignment and duplicate recipients, and combines organiser bidirectional pairs with each active participant's own directional restrictions. A successful first draw is active immediately and returns **200**:
+`POST /groups/{group_id}/draw` accepts an empty body or `{}`. Only the organiser can draw. The organiser must first finalise the current roster and effective restrictions. The randomized backtracking matcher prevents self-assignment and duplicate recipients, and combines organiser bidirectional pairs, grandfathered personal directional restrictions, and approved requests. A successful first draw is active immediately and returns **200**:
 
 ```json
 {"group_id":1,"status":"drawn"}
 ```
 
-Duplicate draws, fewer than two active participants, impossible restrictions, or a missed initial draw deadline return **409**. A failed initial draw leaves the group `open`. Draw responses never contain assignments or private restrictions.
+Duplicate draws, unfinalised restrictions, fewer than two active participants, impossible restrictions, or a missed initial draw deadline return **409**. A failed initial draw leaves the group `open`. Draw responses never contain assignments or private restrictions. Calling this endpoint while `drawn` returns **409**; use the separate general-redraw endpoint below. Dropout-triggered recovery is also a distinct workflow.
+
+### Organiser general redraw
+
+`POST /groups/{group_id}/redraw` is organiser-only and requires the current approved version, explicit confirmation, and a non-empty reason of at most 500 characters:
+
+```json
+{"confirmed":true,"reason":"A participant requested a fresh draw.","expected_draw_version_id":7}
+```
+
+The organiser must have current restriction finalisation. Pending restriction requests, a non-drawn exchange, or a stale expected version return **409**; missing or invalid fields return **422**. The randomized matcher uses the current effective restrictions and must produce a complete valid mapping with at least one giver-recipient pair changed. On success, the old version becomes `superseded` and a new version becomes `active` atomically; the response is `{"group_id":1,"status":"drawn"}`. Existing gift progress is retained only for unchanged pairs and changed pairs start at `planning`. Active members receive `draw_active`. The reason is retained internally on the version and is never returned in metadata, activity, or notifications.
+
+If no alternative matching exists, the endpoint returns **409** and leaves the existing approved version, assignments, progress, and notifications unchanged. A retry using a superseded expected version returns **409**.
+
+### Private participant redraw requests
+
+These requests ask the organiser to consider a redraw; approval does not start a redraw. They do not alter matching constraints or restriction finalisation.
+
+| Request | JSON body | Success and permission |
+| --- | --- | --- |
+| `POST /groups/{group_id}/redraw-requests` | None or `{}` | **201** with `{"id":31,"status":"pending","created_at":"2026-12-18T08:30:00Z"}`; active member with an approved draw |
+| `GET /groups/{group_id}/redraw-requests/mine` | None | **200** with the caller's pending requests only |
+| `GET /groups/{group_id}/redraw-requests` | None | **200** with request statuses and requester identity; organiser only |
+| `PATCH /groups/{group_id}/redraw-requests/{request_id}` | `{"decision":"approve"}` or `{"decision":"reject"}` | **200** with `{"id":31,"status":"approved"}` or `"rejected"`; organiser only |
+| `DELETE /groups/{group_id}/redraw-requests/{request_id}` | None | **204**; request owner only, pending requests only |
+
+The own-list response is `{"requests":[{"id":31,"status":"pending","created_at":"2026-12-18T08:30:00Z"}]}`. One pending request per participant and exchange is allowed. Duplicate creation or resolving an already-finalised request returns **409**. Other active members cannot read or cancel a request; owner-only lookup/cancel uses **404** for inaccessible or non-pending requests. An inactive/departed member loses access. Creation requires an active approved draw; the organiser may decide pending requests without causing a draw. The organiser is notified with `redraw_request_received`; a requester receives `redraw_request_approved` or `redraw_request_rejected`. Request lifecycle activity is generic and redacts the requester's identity from both active and archived shared feeds. No request includes reasons or target selections.
 
 ### My assignment
 
@@ -288,14 +351,14 @@ This is the caller's recipient only; it contains no incoming giver. The legacy `
 `POST /groups/{group_id}/dropout` accepts `{}` or no body to withdraw the caller. The organiser can remove a member by sending `{"participant_id":4}`. A successful withdrawal returns **200**, for example:
 
 ```json
-{"participant_id":4,"status":"pending_approval","draw_version_id":7,"outcome":"withdrawn","repair_method":"direct"}
+{"participant_id":4,"status":"pending_approval","draw_version_id":7,"outcome":"withdrawn","repair_method":"fresh"}
 ```
 
 - Before the first draw, withdrawal leaves the group `open`; `draw_version_id` and `repair_method` are `null`.
 - After an approved draw, withdrawal immediately invalidates the active version. Its assignments remain internal as history, while all assignment and gift-progress reads are blocked.
-- The backend attempts direct repair, then randomized backtracking while preferring existing valid matches. A successful repair creates a new `pending_approval` version; `repair_method` is `direct` or `backtracking`. It does not activate automatically.
+- The backend immediately clears the active assignment mirror and runs a fresh randomized matching across every remaining active participant, preferring prior eligible pairs only as a search optimization. A successful match creates a new `pending_approval` version with `repair_method: "fresh"`; it does not activate automatically. The roster change invalidates restriction finalisation, so the organiser must explicitly finalise again before approving the candidate.
 - If no valid candidate can be built, the group becomes `needs_repair`; `draw_version_id` and `repair_method` are `null`. The organiser can retry after changing the roster or recovery rules.
-- A withdrawal while a candidate is pending supersedes that candidate and retries repair against the new roster. Thus pending candidates cannot remain valid after roster changes.
+- A withdrawal while a candidate is pending supersedes that candidate and runs a fresh matching across the new roster. A withdrawal while `needs_repair` also retries automatically when a previous approved version is available as a preference source. Pending candidates cannot remain valid after roster changes.
 - Repeated withdrawal returns `outcome: "already_withdrawn"` and `repair_method: null`. If the organiser withdraws, ownership transfers to the lowest-ID eligible active participant unless there is no conflict-free successor; in that case the operation fails with **409**.
 
 Regular members receive **403** when removing someone else. An organiser's unknown target returns **404**. Departed members lose group, wishlist, restriction and assignment access and cannot rejoin using the same membership.
@@ -330,7 +393,7 @@ When `status` is `needs_repair`, the organiser may approve a registered account 
 
 The approved person joins with the active invitation code through `POST /groups/join`; the **201** summary has `status: "needs_repair"`. They start with their own profile and empty wishlist/restrictions; they never inherit the departed member's preferences. The scoped preference exception allows them to submit preferences after deadlines until successful recovery, withdrawal or disband. Existing members remain subject to normal deadlines.
 
-Retry recovery with `POST /groups/{group_id}/draw` and `{}` to preserve the saved organiser pairs. To change the complete organiser pair list as part of a successful recovery, send `{"recovery_pairs":[]}` or a replacement `pairs` list. A failed **409** recovery rolls back the proposed organiser-pair change. Personal directional restrictions are never replaced or removed by this option. Successful recovery creates a `pending_approval` version; assignments stay unavailable until the organiser approves it.
+Retry recovery with `POST /groups/{group_id}/draw` and `{}` to use the saved organiser pairs. If `recovery_pairs` is supplied, it must exactly match the saved pairs; a changed list returns **409** and is rolled back. To change organiser pairs, first use `PUT /groups/{group_id}/restrictions` while `needs_repair`, then finalise the restrictions, then retry with `{}`. Personal restrictions and approved request rules are never replaced or removed by recovery. Successful recovery creates a `pending_approval` version; assignments stay unavailable until the organiser finalises current restrictions and approves it.
 
 ### Private gift progress
 
@@ -347,7 +410,7 @@ The only accepted status values are `planning`, `purchased`, `wrapped`, and `rea
 
 ### Activity privacy
 
-Draw lifecycle adds `draw_completed`, `draw_invalidated`, `draw_repair_attempted`, `draw_pending_approval`, `draw_approved`, `draw_rejected`, and `replacement_recovered` events. Existing archive history exposes event type, actor and optional affected member only. It never includes assignments, personal restriction selections, wishlist content, or gift progress.
+Draw lifecycle adds `draw_completed`, `draw_redrawn`, `draw_invalidated`, `draw_repair_attempted`, `draw_pending_approval`, `draw_approved`, `draw_rejected`, and `replacement_recovered` events. Restriction and redraw request lifecycle events are generic; create/cancel activity redacts requester identity in both active and archived feeds. Shared activity and history never include assignments, redraw reasons, request reasons, target identities, restriction selections, wishlist content, or gift progress.
 
 ## Activity and notifications
 
@@ -369,7 +432,7 @@ Draw lifecycle adds `draw_completed`, `draw_invalidated`, `draw_repair_attempted
 ]
 ```
 
-Only active members of a non-disbanded exchange can read its feed. Outsiders and departed members receive **404**; active members requesting the feed after disbanding receive **409** and can instead use the authorized archive history route. Events include membership, ownership, disband, wishlist completion, draw, repair, approval/rejection and replacement-recovery lifecycle types. The feed never includes assignment mappings, forbidden selections, wishlist content or gift progress.
+Only active members of a non-disbanded exchange can read its feed. Outsiders and departed members receive **404**; active members requesting the feed after disbanding receive **409** and can instead use the authorized archive history route. Events include membership, ownership, disband, wishlist completion, restriction/redraw-request lifecycle, draw, repair, approval/rejection and replacement-recovery lifecycle types. Request creation/cancellation hides the actor identity as well as request reasons, target participants and restriction selections. The feed never includes assignment mappings, forbidden selections, redraw reasons, wishlist content or gift progress.
 
 ### Private notifications
 
@@ -403,9 +466,40 @@ Notification types are:
 
 - `approval_required`: sent to the current organiser when a repaired candidate awaits approval.
 - `repair_required`: sent to the current organiser when repair is impossible, an approval candidate is stale, or the organiser rejects a candidate.
-- `draw_active`: sent to each active member when the initial draw activates or an approved recovery becomes active.
+- `draw_active`: sent to each active member when the initial draw activates, a general redraw activates, or an approved recovery becomes active.
+- `draw_invalidated`: sent to the remaining active members when dropout invalidates the previously active draw.
+- `restriction_request_received`: sent to the organiser when a participant submits a request.
+- `restriction_request_approved` and `restriction_request_rejected`: sent privately to the requester when the organiser decides.
+- `redraw_request_received`: sent to the organiser when a participant asks for a general redraw.
+- `redraw_request_approved` and `redraw_request_rejected`: sent privately to the requester when the organiser decides. Approval only records the decision; the organiser must separately call `/redraw`.
+- `wishlist_reminder`, `gift_deadline_reminder`, and `event_day_reminder`: private deadline reminders sent to active members with the corresponding preference enabled.
 
-Notification bodies expose only `id`, `type`, `group_id`, `created_at`, and `read_at`. They contain no actor identity, assignments, restriction selections, wishlists or gift progress. Each notification is inserted in the same transaction as its activity event and domain change. Per-user event and deduplication constraints prevent duplicate notices on retries.
+Notification bodies expose only `id`, `type`, `group_id`, `created_at`, and `read_at`. They contain no actor identity, reasons, target selections, assignments, restriction selections, wishlists or gift progress. Event notifications are inserted in the same transaction as their activity event and domain change. Reminder notifications are private and deliberately have no shared activity event. A unique per-user deduplication key and persistent reminder delivery row prevent duplicate notices on retries, restarts or concurrent scheduler runs.
+
+### Reminder preferences
+
+| Request | JSON body | Success |
+| --- | --- | --- |
+| `GET /notifications/preferences` | None | **200** with the caller's account-private preferences |
+| `PATCH /notifications/preferences` | Any non-empty subset of the three booleans below | **200** with the complete saved preferences |
+
+```json
+{
+  "wishlist_reminders_enabled": true,
+  "gift_deadline_reminders_enabled": true,
+  "event_day_reminders_enabled": true
+}
+```
+
+Preferences are account-scoped, require a valid bearer token, and default to `true` when no saved row exists. PATCH preserves omitted fields. Empty bodies, `null`, non-boolean values and unknown keys return **422**. No preference controls essential `draw_invalidated`, `approval_required`, or `repair_required` notifications; those remain enabled.
+
+The local scheduler uses each exchange's IANA time zone and checks for due reminders every 30 seconds, including immediately after application startup:
+
+- `wishlist_reminder`: 9:00 AM on the day before `wishlist_deadline`; skipped if that participant has completed their wishlist.
+- `gift_deadline_reminder`: 9:00 AM on the day before `gift_preparation_deadline`, when it is configured.
+- `event_day_reminder`: 9:00 AM on `exchange_date`.
+
+Only active participants in non-disbanded exchanges are considered. If the scheduler was offline at the scheduled time, it may deliver the missed reminder after restart only while the local date in the exchange time zone is still on or before that reminder's deadline/event date. It does not send obsolete reminders after that date. A changed deadline is read from the current group settings; the old schedule is not sent, and a new deadline is deduplicated separately. Each private reminder is inserted without an `activity_id`; it contains only its notification type and group ID, never assignment, restriction or gift-progress data.
 
 ## Errors
 
@@ -414,7 +508,7 @@ Notification bodies expose only `id`, `type`, `group_id`, `created_at`, and `rea
 | **401** | Missing, invalid, or expired token. Login also uses this status for incorrect credentials. |
 | **403** | An active member tried an organiser-only action without ownership. |
 | **404** | Missing or inaccessible group, participant, history or photo, or an unusable invitation code. |
-| **409** | Duplicate signup email, group name, membership or draw, unavailable assignments, an impossible draw, a missed deadline, or an operation blocked by archive or draw state. |
+| **409** | Duplicate signup email, group name, membership, pending restriction request or draw; pending requests or unfinalised restrictions; unavailable assignments; an impossible draw; a missed deadline; or an operation blocked by archive or draw state. |
 | **413** | Photo file or multipart request exceeds the upload size limit. |
 | **415** | Unsupported profile photo media type. |
 | **422** | Invalid input. Unexpected fields on group request bodies are rejected. |

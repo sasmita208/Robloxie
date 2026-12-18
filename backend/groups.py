@@ -1,6 +1,6 @@
 """Authenticated group, wishlist, and forbidden-pair routes."""
 
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -12,7 +12,7 @@ from backend.database import connect_database, new_invitation_code
 from backend.exchange_activity import record_activity
 from backend.exchange_settings import (
     Budget, CalendarDate, Currency, GroupInput, GroupName, GroupSettings,
-    default_invitation_expiry, enforce_deadline, invitation_status, validate_deadlines,
+    default_invitation_expiry, enforce_deadline, invitation_status, utc_now, validate_deadlines,
 )
 from backend.profiles import PresetAvatar
 
@@ -62,11 +62,13 @@ class GroupSummary(BaseModel):
     participant_id: int
     invitation_code: str | None
     draw_completed: bool
+    restrictions_finalised: bool
     status: ExchangeStatus
     description: str | None
     currency: Currency | None
     time_zone: str
     wishlist_deadline: date | None
+    gift_preparation_deadline: date | None
     restrictions_deadline: date | None
     draw_deadline: date | None
     organiser_id: str
@@ -96,6 +98,11 @@ class Wishlist(BaseModel):
 
 class Restrictions(GroupInput):
     pairs: ForbiddenPairs
+
+
+class RestrictionFinalisation(BaseModel):
+    finalised: bool
+    finalised_at: datetime
 
 
 def member_group(connection, user_id, group_id):
@@ -130,6 +137,13 @@ def exchange_status(group) -> ExchangeStatus:
     return "drawn" if group["current_draw_version_id"] is not None and group["draw_completed"] else "open"
 
 
+def restrictions_finalised(group):
+    return (
+        group["restrictions_finalised_at"] is not None
+        and group["restrictions_finalised_revision"] == group["draw_revision"]
+    )
+
+
 def enforce_preference_deadline(group, field, label):
     if group["replacement_preparing"] and group["needs_repair"]:
         return
@@ -151,11 +165,13 @@ def group_summary(group, user_id):
         participant_id=group["participant_id"],
         invitation_code=group["invitation_code"] if is_organiser and invitation_status(group) == "active" else None,
         draw_completed=exchange_status(group) == "drawn",
+        restrictions_finalised=restrictions_finalised(group),
         status=exchange_status(group),
         description=group["description"],
         currency=group["currency"],
         time_zone=group["time_zone"],
         wishlist_deadline=group["wishlist_deadline"],
+        gift_preparation_deadline=group["gift_preparation_deadline"],
         restrictions_deadline=group["restrictions_deadline"],
         draw_deadline=group["draw_deadline"],
         organiser_id=group["owner_id"],
@@ -174,16 +190,16 @@ def create_group(data: CreateGroup, request: Request, user: CurrentUser):
             INSERT INTO "groups" (
                 name, owner_id, budget_cents, exchange_date, invitation_code, description,
                 currency, time_zone, wishlist_deadline, restrictions_deadline, draw_deadline,
-                invitation_expires_at
+                invitation_expires_at, gift_preparation_deadline
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(owner_id, name) DO NOTHING
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(owner_id, name) DO NOTHING
             """,
             (
                 data.name, user.id, int(data.budget * 100), data.exchange_date.isoformat(),
                 new_invitation_code(connection, check_retired=True),
                 data.description, data.currency, data.time_zone,
                 settings["wishlist_deadline"], settings["restrictions_deadline"], settings["draw_deadline"],
-                default_invitation_expiry(),
+                default_invitation_expiry(), settings["gift_preparation_deadline"],
             ),
         )
         if result.rowcount == 0:
@@ -311,17 +327,27 @@ def get_wishlist(group_id: GroupID, request: Request, user: CurrentUser):
 
 @router.put("/{group_id}/restrictions", response_model=Restrictions)
 def put_restrictions(group_id: GroupID, data: Restrictions, request: Request, user: CurrentUser):
-    """Replace a group's forbidden pairs before the draw."""
+    """Replace organiser-defined forbidden pairs before a draw or during repair."""
     with connect_database(request.app.state.database_path, write=True) as connection:
         group = organiser_group(connection, user.id, group_id)
-        if exchange_status(group) != "open":
-            raise HTTPException(status_code=409, detail="Restrictions are locked after the draw.")
-        enforce_deadline(group, "restrictions_deadline", "restriction")
+        status = exchange_status(group)
+        if status not in {"open", "needs_repair"}:
+            raise HTTPException(status_code=409, detail="Restrictions are locked while assignments are active.")
+        if status == "open":
+            enforce_deadline(group, "restrictions_deadline", "restriction")
 
+        previous = {
+            tuple(row)
+            for row in connection.execute(
+                "SELECT first_participant_id, second_participant_id FROM restrictions WHERE group_id = ?",
+                (group_id,),
+            )
+        }
         pairs = replace_restrictions(connection, group_id, data.pairs)
-        connection.execute(
-            'UPDATE "groups" SET draw_revision = draw_revision + 1 WHERE id = ?', (group_id,)
-        )
+        if previous != set(pairs):
+            connection.execute(
+                'UPDATE "groups" SET draw_revision = draw_revision + 1 WHERE id = ?', (group_id,)
+            )
     return Restrictions(pairs=pairs)
 
 
@@ -343,6 +369,15 @@ def replace_restrictions(connection, group_id, requested_pairs):
         pairs.add(pair)
 
     ordered_pairs = sorted(pairs)
+    existing = {
+        tuple(row)
+        for row in connection.execute(
+            "SELECT first_participant_id, second_participant_id FROM restrictions WHERE group_id = ?",
+            (group_id,),
+        )
+    }
+    if existing == pairs:
+        return ordered_pairs
     connection.execute("DELETE FROM restrictions WHERE group_id = ?", (group_id,))
     connection.executemany(
         """
@@ -367,6 +402,73 @@ def active_forbidden_pairs(connection, group_id):
         (group_id,),
     )
     return [tuple(row) for row in rows]
+
+
+def active_matching_pairs(connection, group_id):
+    rows = connection.execute(
+        """
+        SELECT first_participant_id, second_participant_id
+        FROM (
+            SELECT r.first_participant_id, r.second_participant_id
+            FROM restrictions AS r
+            JOIN participants AS first
+                ON first.group_id = r.group_id AND first.id = r.first_participant_id
+            JOIN participants AS second
+                ON second.group_id = r.group_id AND second.id = r.second_participant_id
+            WHERE r.group_id = ? AND first.active = 1 AND second.active = 1
+            UNION
+            SELECT MIN(r.requester_id, r.target_id), MAX(r.requester_id, r.target_id)
+            FROM restriction_requests AS r
+            JOIN participants AS requester
+                ON requester.group_id = r.group_id AND requester.id = r.requester_id
+            JOIN participants AS target
+                ON target.group_id = r.group_id AND target.id = r.target_id
+            WHERE r.group_id = ? AND r.status = 'approved' AND r.behavior = 'bidirectional'
+              AND requester.active = 1 AND target.active = 1
+        )
+        ORDER BY first_participant_id, second_participant_id
+        """,
+        (group_id, group_id),
+    )
+    return [tuple(row) for row in rows]
+
+
+@router.post("/{group_id}/restrictions/finalise", response_model=RestrictionFinalisation)
+def finalise_restrictions(group_id: GroupID, request: Request, user: CurrentUser):
+    with connect_database(request.app.state.database_path, write=True) as connection:
+        group = organiser_group(
+            connection,
+            user.id,
+            group_id,
+            message="Only the organiser can finalise restrictions.",
+        )
+        if exchange_status(group) not in {"open", "needs_repair", "pending_approval"}:
+            raise HTTPException(
+                status_code=409,
+                detail="Restrictions cannot be finalised while an approved draw is active.",
+            )
+        pending = connection.execute(
+            "SELECT 1 FROM restriction_requests WHERE group_id = ? AND status = 'pending' LIMIT 1",
+            (group_id,),
+        ).fetchone()
+        if pending is not None:
+            raise HTTPException(status_code=409, detail="Resolve all pending restriction requests first.")
+        if restrictions_finalised(group):
+            finalised_at = group["restrictions_finalised_at"]
+        else:
+            finalised_at = int(utc_now().timestamp())
+            connection.execute(
+                """
+                UPDATE "groups"
+                SET restrictions_finalised_at = ?, restrictions_finalised_revision = draw_revision
+                WHERE id = ?
+                """,
+                (finalised_at, group_id),
+            )
+    return RestrictionFinalisation(
+        finalised=True,
+        finalised_at=datetime.fromtimestamp(finalised_at, timezone.utc),
+    )
 
 
 @router.get("/{group_id}/restrictions", response_model=Restrictions)

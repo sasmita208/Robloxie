@@ -31,7 +31,8 @@ class DatabaseTests(unittest.TestCase):
             "users", "groups", "participants", "wishlists", "restrictions", "assignments", "auth_sessions",
             "exchange_activity", "retired_invitation_codes", "wishlist_items", "personal_restrictions",
             "draw_versions", "draw_version_assignments", "gift_progress",
-            "notifications",
+            "notifications", "restriction_requests", "redraw_requests",
+            "notification_preferences", "reminder_deliveries",
         }
         with connect_database(self.path) as connection:
             tables = connection.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'sqlite_sequence'")
@@ -44,6 +45,8 @@ class DatabaseTests(unittest.TestCase):
                     "personal_restrictions": ["group_id", "giver_id", "recipient_id"],
                     "draw_version_assignments": ["group_id", "draw_version_id", "giver_id"],
                     "gift_progress": ["group_id", "draw_version_id", "giver_id"],
+                    "redraw_requests": ["id"],
+                    "notification_preferences": ["user_id"],
                 }
                 self.assertEqual([row["name"] for row in columns if row["pk"]], keys.get(table, ["id"]))
 
@@ -108,6 +111,10 @@ class DatabaseTests(unittest.TestCase):
         with connect_database(self.path) as connection:
             self.seed_groups(connection)
             connection.execute("INSERT INTO wishlists VALUES (1, 1, 'A book')")
+            connection.execute(
+                "INSERT INTO redraw_requests (group_id, requester_id, status, created_at) "
+                "VALUES (1, 1, 'pending', 1)"
+            )
             connection.execute("INSERT INTO restrictions VALUES (1, 1, 1, 2)")
             connection.execute("INSERT INTO assignments VALUES (1, 1, 2, 3)")
             now = 1
@@ -146,5 +153,24 @@ class DatabaseTests(unittest.TestCase):
             for table in (
                 "wishlists", "restrictions", "assignments", "draw_versions",
                 "draw_version_assignments", "gift_progress",
+                "redraw_requests",
             ):
                 self.assertEqual(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+
+    def test_redraw_request_database_constraints(self):
+        with connect_database(self.path) as connection:
+            self.seed_groups(connection)
+            connection.execute(
+                "INSERT INTO redraw_requests (group_id, requester_id, status, created_at) "
+                "VALUES (1, 1, 'pending', 1)"
+            )
+            for statement in (
+                "INSERT INTO redraw_requests (group_id, requester_id, status, created_at) "
+                "VALUES (1, 1, 'pending', 2)",
+                "INSERT INTO redraw_requests (group_id, requester_id, status, created_at) "
+                "VALUES (1, 999, 'pending', 2)",
+                "INSERT INTO redraw_requests (group_id, requester_id, status, created_at, decided_at) "
+                "VALUES (1, 2, 'invalid', 2, 2)",
+            ):
+                with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
+                    connection.execute(statement)

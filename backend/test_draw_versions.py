@@ -35,12 +35,29 @@ class DrawVersionAPITests(unittest.TestCase):
             self.users[name] = response.json()["id"]
 
     def call(self, method, path, status, user="Alice", body=None, headers=None):
+        self.finalise_before_draw(method, path, user, headers)
         options = {"json": body} if body is not None else {}
         response = self.client.request(
             method, path, headers=headers if headers is not None else self.headers.get(user), **options
         )
         self.assertEqual(response.status_code, status, f"{method} {path}: {response.text}")
         return response.json() if response.content else None
+
+    def finalise_before_draw(self, method, path, user, headers):
+        if method != "POST" or not (path.endswith("/draw") or path.endswith("/approve")):
+            return
+        group_path = path.split("/draws/")[0] if path.endswith("/approve") else path[:-5]
+        auth_headers = headers if headers is not None else self.headers.get(user)
+        summary = self.client.get(group_path, headers=auth_headers)
+        if summary.status_code != 200:
+            return
+        group = summary.json()
+        if (
+            group["is_organiser"]
+            and not group["restrictions_finalised"]
+            and group["status"] in {"open", "needs_repair", "pending_approval"}
+        ):
+            self.client.post(group_path + "/restrictions/finalise", headers=auth_headers)
 
     def create_group(self, members=("Bob", "Cara", "Dan")):
         group = self.call(
@@ -113,7 +130,7 @@ class DrawVersionAPITests(unittest.TestCase):
         self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
         departure = self.call("POST", path + "/dropout", 200, "Dan", {})
         self.assertEqual(departure["status"], "pending_approval")
-        self.assertEqual(departure["repair_method"], "direct")
+        self.assertEqual(departure["repair_method"], "fresh")
         version_id = departure["draw_version_id"]
         pending = self.pending(path)
         self.assertEqual(
@@ -283,6 +300,7 @@ class DrawVersionAPITests(unittest.TestCase):
         path, group, ids = self.create_group()
         self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
         version_id = self.call("POST", path + "/dropout", 200, "Dan", {})["draw_version_id"]
+        self.call("POST", path + "/restrictions/finalise", 200)
         barrier = Barrier(2, timeout=5)
 
         def approve_as_alice():
@@ -318,6 +336,7 @@ class DrawVersionAPITests(unittest.TestCase):
         path, group, ids = self.create_group()
         self.draw(path, ids, {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"})
         version_id = self.call("POST", path + "/dropout", 200, "Dan", {})["draw_version_id"]
+        self.call("POST", path + "/restrictions/finalise", 200)
         barrier = Barrier(2, timeout=5)
 
         def approve():
@@ -345,6 +364,237 @@ class DrawVersionAPITests(unittest.TestCase):
             ).fetchone()[0]
             self.assertEqual(active, 0)
 
+    def test_general_redraw_activates_alternative_and_preserves_pair_progress(self):
+        path, group, ids = self.create_group()
+        original = {"Alice": "Bob", "Bob": "Cara", "Cara": "Dan", "Dan": "Alice"}
+        self.draw(path, ids, original)
+        progress = self.call("GET", path + "/assignment/progress", 200, "Alice")
+        self.call(
+            "PUT",
+            path + "/assignment/progress",
+            200,
+            "Alice",
+            {"draw_version_id": progress["draw_version_id"], "status": "purchased"},
+        )
+        self.call(
+            "PUT",
+            path + "/assignment/progress",
+            200,
+            "Bob",
+            {"draw_version_id": progress["draw_version_id"], "status": "wrapped"},
+        )
+        with connect_database(self.database) as connection:
+            old_version_id = connection.execute(
+                'SELECT current_draw_version_id FROM "groups" WHERE id = ?', (group["id"],)
+            ).fetchone()[0]
+        redraw_body = {
+            "confirmed": True,
+            "reason": "A participant requested a fresh draw.",
+            "expected_draw_version_id": old_version_id,
+        }
+        self.call("POST", path + "/redraw", 403, "Bob", redraw_body)
+        self.call(
+            "POST",
+            path + "/redraw",
+            422,
+            body={**redraw_body, "confirmed": False},
+        )
+        self.call(
+            "POST",
+            path + "/redraw",
+            422,
+            body={**redraw_body, "reason": "  "},
+        )
+        alternate = {
+            str(ids["Alice"]): str(ids["Bob"]),
+            str(ids["Bob"]): str(ids["Dan"]),
+            str(ids["Dan"]): str(ids["Cara"]),
+            str(ids["Cara"]): str(ids["Alice"]),
+        }
+        with patch("backend.exchanges.draw_assignments", return_value=alternate) as matcher:
+            result = self.call(
+                "POST",
+                path + "/redraw",
+                200,
+                body=redraw_body,
+            )
+        self.assertEqual(result, {"group_id": group["id"], "status": "drawn"})
+        self.assertEqual(matcher.call_args.kwargs["max_preserved"], len(ids) - 1)
+        self.assertNotIn("reason", result)
+        with connect_database(self.database) as connection:
+            versions = connection.execute(
+                "SELECT id, status, redraw_reason FROM draw_versions WHERE group_id = ? ORDER BY version_number",
+                (group["id"],),
+            ).fetchall()
+            self.assertEqual([row["status"] for row in versions], ["superseded", "active"])
+            self.assertEqual(versions[1]["redraw_reason"], "A participant requested a fresh draw.")
+            new_version_id = versions[1]["id"]
+        self.assertNotEqual(new_version_id, old_version_id)
+        self.assertEqual(
+            self.call("GET", path + "/assignment/progress", 200, "Alice")["status"],
+            "purchased",
+        )
+        self.assertEqual(
+            self.call("GET", path + "/assignment/progress", 200, "Bob")["status"],
+            "planning",
+        )
+        self.call(
+            "POST",
+            path + "/redraw",
+            409,
+            body={
+                "confirmed": True,
+                "reason": "A stale request.",
+                "expected_draw_version_id": old_version_id,
+            },
+        )
+
+    def test_general_redraw_with_no_alternative_preserves_approved_draw(self):
+        path, group, ids = self.create_group(members=("Bob",))
+        self.draw(path, ids, {"Alice": "Bob", "Bob": "Alice"})
+        with connect_database(self.database) as connection:
+            old_version_id = connection.execute(
+                'SELECT current_draw_version_id FROM "groups" WHERE id = ?', (group["id"],)
+            ).fetchone()[0]
+        self.call(
+            "POST",
+            path + "/redraw",
+            409,
+            body={
+                "confirmed": True,
+                "reason": "Try another draw.",
+                "expected_draw_version_id": old_version_id,
+            },
+        )
+        with connect_database(self.database) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT status FROM draw_versions WHERE id = ?", (old_version_id,)
+                ).fetchone()[0],
+                "active",
+            )
+            self.assertEqual(
+                connection.execute(
+                    'SELECT current_draw_version_id FROM "groups" WHERE id = ?', (group["id"],)
+                ).fetchone()[0],
+                old_version_id,
+            )
+        self.call("GET", path + "/assignment", 200, "Alice")
+
+    def test_redraw_request_visibility_cancellation_and_resolution(self):
+        path, group, ids = self.create_group()
+        self.draw(path, ids)
+        self.call("GET", path + "/draws/pending", 404)
+        with connect_database(self.database) as connection:
+            active_version_id = connection.execute(
+                'SELECT current_draw_version_id FROM "groups" WHERE id = ?', (group["id"],)
+            ).fetchone()[0]
+        created = self.call("POST", path + "/redraw-requests", 201, "Bob", {})
+        self.assertEqual(created["status"], "pending")
+        self.call("POST", path + "/redraw-requests", 409, "Bob", {})
+        own = self.call("GET", path + "/redraw-requests/mine", 200, "Bob")
+        self.assertEqual([item["id"] for item in own["requests"]], [created["id"]])
+        self.assertEqual(
+            self.call("GET", path + "/redraw-requests/mine", 200, "Cara")["requests"],
+            [],
+        )
+        self.call("GET", path + "/redraw-requests", 403, "Bob")
+        organiser_view = self.call("GET", path + "/redraw-requests", 200)
+        self.assertEqual(organiser_view["requests"][0]["requester_name"], "Bob")
+        feed = self.call("GET", path + "/activity", 200, "Cara")
+        request_event = next(event for event in feed if event["type"] == "redraw_request_created")
+        self.assertIsNone(request_event["actor_id"])
+        self.assertEqual(request_event["actor_name"], "A participant")
+        self.call("DELETE", path + f"/redraw-requests/{created['id']}", 404, "Cara")
+        self.call("DELETE", path + f"/redraw-requests/{created['id']}", 204, "Bob")
+        self.assertEqual(
+            self.call("GET", path + "/redraw-requests/mine", 200, "Bob")["requests"],
+            [],
+        )
+        second = self.call("POST", path + "/redraw-requests", 201, "Bob", {})
+        self.call(
+            "PATCH",
+            path + f"/redraw-requests/{second['id']}",
+            403,
+            "Bob",
+            {"decision": "approve"},
+        )
+        self.call(
+            "PATCH",
+            path + f"/redraw-requests/{second['id']}",
+            200,
+            body={"decision": "approve"},
+        )
+        self.call(
+            "PATCH",
+            path + f"/redraw-requests/{second['id']}",
+            409,
+            body={"decision": "reject"},
+        )
+        with connect_database(self.database) as connection:
+            self.assertEqual(
+                connection.execute(
+                    'SELECT current_draw_version_id FROM "groups" WHERE id = ?', (group["id"],)
+                ).fetchone()[0],
+                active_version_id,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM notifications WHERE group_id = ? AND type = 'redraw_request_received'",
+                    (group["id"],),
+                ).fetchone()[0],
+                2,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND type = 'redraw_request_approved'",
+                    (self.users["Bob"],),
+                ).fetchone()[0],
+                1,
+            )
+        rejected = self.call("POST", path + "/redraw-requests", 201, "Cara", {})
+        self.call(
+            "PATCH",
+            path + f"/redraw-requests/{rejected['id']}",
+            200,
+            body={"decision": "reject"},
+        )
+        with connect_database(self.database) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM notifications WHERE group_id = ? AND type = 'redraw_request_received'",
+                    (group["id"],),
+                ).fetchone()[0],
+                3,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND type = 'redraw_request_rejected'",
+                    (self.users["Cara"],),
+                ).fetchone()[0],
+                1,
+            )
+        self.call("POST", path + "/disband", 200)
+        history = self.call("GET", path + "/history", 200, "Cara")
+        archived_request = next(
+            event for event in history["activity"] if event["type"] == "redraw_request_created"
+        )
+        self.assertIsNone(archived_request["actor_id"])
+        self.assertEqual(archived_request["actor_name"], "A participant")
+
+    def test_departure_cancels_requesters_pending_redraw_request(self):
+        path, group, ids = self.create_group()
+        self.draw(path, ids)
+        created = self.call("POST", path + "/redraw-requests", 201, "Bob", {})
+        self.call("POST", path + "/dropout", 200, body={"participant_id": ids["Bob"]})
+        self.call("GET", path + "/redraw-requests/mine", 404, "Bob")
+        with connect_database(self.database) as connection:
+            row = connection.execute(
+                "SELECT status, decided_at FROM redraw_requests WHERE id = ?", (created["id"],)
+            ).fetchone()
+            self.assertEqual(row["status"], "cancelled")
+            self.assertIsNotNone(row["decided_at"])
+
 
 class DrawVersionMigrationTests(unittest.TestCase):
     def setUp(self):
@@ -354,6 +604,10 @@ class DrawVersionMigrationTests(unittest.TestCase):
         self.empty_migration.touch()
         with patch("backend.database.DRAW_VERSIONS_MIGRATION", self.empty_migration), \
              patch("backend.database.NOTIFICATIONS_MIGRATION", self.empty_migration), \
+             patch("backend.database.RESTRICTION_REQUESTS_MIGRATION", self.empty_migration), \
+             patch("backend.database.RESTRICTION_FINALISATION_MIGRATION", self.empty_migration), \
+             patch("backend.database.GENERAL_REDRAW_MIGRATION", self.empty_migration), \
+             patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", self.empty_migration), \
              patch("backend.database.SCHEMA_VERSION", 8):
             initialize_database(self.path)
 
@@ -388,7 +642,7 @@ class DrawVersionMigrationTests(unittest.TestCase):
         initialize_database(self.path)
         initialize_database(self.path)
         with connect_database(self.path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             active = connection.execute(
@@ -404,6 +658,12 @@ class DrawVersionMigrationTests(unittest.TestCase):
                 ).fetchone()),
                 (1, 1, 0),
             )
+            finalised = connection.execute(
+                'SELECT restrictions_finalised_at, restrictions_finalised_revision, draw_revision '
+                'FROM "groups" WHERE id = 1'
+            ).fetchone()
+            self.assertIsNotNone(finalised["restrictions_finalised_at"])
+            self.assertEqual(finalised["restrictions_finalised_revision"], finalised["draw_revision"])
             self.assertEqual(
                 connection.execute(
                     "SELECT COUNT(*) FROM draw_version_assignments WHERE group_id=1 AND draw_version_id=1"
@@ -416,6 +676,9 @@ class DrawVersionMigrationTests(unittest.TestCase):
                 ).fetchone()),
                 (None, 0, 1),
             )
+            self.assertIsNone(connection.execute(
+                'SELECT restrictions_finalised_at FROM "groups" WHERE id = 2'
+            ).fetchone()[0])
             self.assertIsNone(
                 connection.execute("SELECT id FROM draw_versions WHERE group_id=2").fetchone()
             )
@@ -436,6 +699,8 @@ class DrawVersionMigrationTests(unittest.TestCase):
             )
 
     def test_failed_v9_migration_rolls_back_completely(self):
+        with connect_database(self.path, write=True) as connection:
+            connection.execute("PRAGMA user_version = 8")
         self.empty_migration.write_text(
             "ALTER TABLE participants ADD COLUMN migration_probe TEXT;\n"
             "SELECT * FROM table_that_does_not_exist;\n",

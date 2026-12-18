@@ -29,9 +29,25 @@ class PreferenceTests(unittest.TestCase):
     def call(self, status, method, path, data=None, user="Alice"):
         token = self.tokens.get(user)
         headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self.finalise_before_draw(method, path, headers)
         response = self.client.request(method, path, headers=headers, json=data)
         self.assertEqual(response.status_code, status, response.text)
         return response.json() if response.content else None
+
+    def finalise_before_draw(self, method, path, headers):
+        if method != "POST" or not (path.endswith("/draw") or path.endswith("/approve")):
+            return
+        group_path = path.split("/draws/")[0] if path.endswith("/approve") else path[:-5]
+        summary = self.client.get(group_path, headers=headers)
+        if summary.status_code != 200:
+            return
+        group = summary.json()
+        if (
+            group["is_organiser"]
+            and not group["restrictions_finalised"]
+            and group["status"] in {"open", "needs_repair", "pending_approval"}
+        ):
+            self.client.post(group_path + "/restrictions/finalise", headers=headers)
 
     def group(self, members=("Bob", "Chloe"), **settings):
         group = self.call(201, "POST", "/groups", {
@@ -48,9 +64,38 @@ class PreferenceTests(unittest.TestCase):
         self.ids[name] = joined["participant_id"]
 
     def rules(self, user, *excluded, status=200):
-        return self.call(status, "PUT", self.path + "/restrictions/me", {
-            "excluded_participant_ids": [self.ids[name] for name in excluded],
-        }, user)
+        body = {"excluded_participant_ids": [self.ids[name] for name in excluded]}
+        if status != 200:
+            return self.call(status, "PUT", self.path + "/restrictions/me", body, user)
+        group_id = int(self.path.rsplit("/", 1)[1])
+        participant_id = self.ids[user]
+        with connect_database(self.database, write=True) as connection:
+            previous = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT recipient_id FROM personal_restrictions WHERE group_id = ? AND giver_id = ?",
+                    (group_id, participant_id),
+                )
+            }
+            selected = set(body["excluded_participant_ids"])
+            if previous != selected:
+                connection.execute(
+                    "DELETE FROM personal_restrictions WHERE group_id = ? AND giver_id = ?",
+                    (group_id, participant_id),
+                )
+                connection.executemany(
+                    "INSERT INTO personal_restrictions (group_id, giver_id, recipient_id) VALUES (?, ?, ?)",
+                    [(group_id, participant_id, recipient_id) for recipient_id in sorted(selected)],
+                )
+                connection.execute(
+                    "UPDATE participants SET restrictions_submitted_at = NULL WHERE id = ?",
+                    (participant_id,),
+                )
+                connection.execute(
+                    'UPDATE "groups" SET draw_revision = draw_revision + 1 WHERE id = ?',
+                    (group_id,),
+                )
+        return self.call(200, "GET", self.path + "/restrictions/me", user=user)
 
     def recipient(self, user):
         return self.call(200, "GET", self.path + "/assignment", user=user)["recipient"]["id"]
@@ -210,7 +255,7 @@ class PreferenceTests(unittest.TestCase):
                          [self.ids["Alice"]])
         self.call(409, "GET", self.path + "/assignment")
 
-    def test_dropout_backtracks_when_directional_rule_blocks_the_shortcut(self):
+    def test_dropout_fresh_matching_respects_directional_rules(self):
         self.group(members=("Bob", "Chloe", "Dan"))
         self.rules("Alice", "Chloe")
         self.rules("Bob", "Dan")
@@ -220,14 +265,14 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual(self.recipient("Alice"), self.ids["Dan"])
         self.assertEqual(self.recipient("Dan"), self.ids["Chloe"])
         result = self.call(200, "POST", self.path + "/dropout", {}, "Dan")
-        self.assertEqual(result["repair_method"], "backtracking")
+        self.assertEqual(result["repair_method"], "fresh")
         self.assertEqual(result["status"], "pending_approval")
         self.approve_pending()
         self.assertEqual(self.recipient("Alice"), self.ids["Bob"])
         self.assertEqual(self.recipient("Bob"), self.ids["Chloe"])
         self.assertEqual(self.recipient("Chloe"), self.ids["Alice"])
 
-    def test_dropout_direct_repair_allows_the_reverse_of_a_personal_rule(self):
+    def test_dropout_fresh_matching_allows_the_reverse_of_a_personal_rule(self):
         self.group(members=("Bob", "Chloe", "Dan"))
         self.rules("Bob", "Dan")
         self.rules("Chloe", "Alice", "Dan")
@@ -236,7 +281,7 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual(self.recipient("Alice"), self.ids["Dan"])
         self.assertEqual(self.recipient("Dan"), self.ids["Chloe"])
         result = self.call(200, "POST", self.path + "/dropout", {}, "Dan")
-        self.assertEqual(result["repair_method"], "direct")
+        self.assertEqual(result["repair_method"], "fresh")
         self.assertEqual(result["status"], "pending_approval")
         self.approve_pending()
         self.assertEqual(self.recipient("Alice"), self.ids["Chloe"])
@@ -316,6 +361,10 @@ class PreferenceDatabaseAndAlgorithmTests(unittest.TestCase):
         with patch("backend.database.PARTICIPANT_PREFERENCES_MIGRATION", stub), \
              patch("backend.database.DRAW_VERSIONS_MIGRATION", stub), \
              patch("backend.database.NOTIFICATIONS_MIGRATION", stub), \
+             patch("backend.database.RESTRICTION_REQUESTS_MIGRATION", stub), \
+             patch("backend.database.RESTRICTION_FINALISATION_MIGRATION", stub), \
+             patch("backend.database.GENERAL_REDRAW_MIGRATION", stub), \
+             patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", stub), \
              patch("backend.database.SCHEMA_VERSION", 7):
             initialize_database(path)
         with connect_database(path) as connection:
@@ -325,6 +374,7 @@ class PreferenceDatabaseAndAlgorithmTests(unittest.TestCase):
                 INSERT INTO participants (id, group_id, user_id) VALUES (1, 1, 'a');
                 INSERT INTO wishlists (participant_id, details) VALUES (1, 'A handwritten card');
                 INSERT INTO exchange_activity VALUES (31, 1, 'exchange_created', 'a', 'A', NULL, NULL, 9);
+                PRAGMA user_version = 7;
             """)
             tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
             original = {}
@@ -334,7 +384,7 @@ class PreferenceDatabaseAndAlgorithmTests(unittest.TestCase):
         initialize_database(path)
         initialize_database(path)
         with connect_database(path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             for table, (columns, rows) in original.items():

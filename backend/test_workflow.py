@@ -36,6 +36,7 @@ class BackendWorkflowTests(unittest.TestCase):
             self.headers[name] = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     def call(self, method, path, status, user=None, body=None, *, headers=None):
+        self.finalise_before_draw(method, path, user, headers)
         options = {"json": body} if body is not None else {}
         response = self.client.request(
             method, path, headers=headers if headers is not None else self.headers.get(user), **options
@@ -43,6 +44,22 @@ class BackendWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, status, f"{method} {path}")
         self.assertEqual(response.headers.get("cache-control"), "no-store", f"{method} {path}")
         return response
+
+    def finalise_before_draw(self, method, path, user, headers):
+        if method != "POST" or not (path.endswith("/draw") or path.endswith("/approve")):
+            return
+        group_path = path.split("/draws/")[0] if path.endswith("/approve") else path[:-5]
+        auth_headers = headers if headers is not None else self.headers.get(user)
+        summary = self.client.get(group_path, headers=auth_headers)
+        if summary.status_code != 200:
+            return
+        group = summary.json()
+        if (
+            group["is_organiser"]
+            and not group["restrictions_finalised"]
+            and group["status"] in {"open", "needs_repair", "pending_approval"}
+        ):
+            self.client.post(group_path + "/restrictions/finalise", headers=auth_headers)
 
     def make_group(self, name):
         created = self.call("POST", "/groups", 201, "Sasmita", {
@@ -147,23 +164,17 @@ class BackendWorkflowTests(unittest.TestCase):
     def test_automatic_dropout_repair_in_a_separate_group(self):
         path, _, roster = self.make_group("Automatic repair")
         self.call("POST", path + "/draw", 200, "Sasmita", {})
-        original = self.assert_draw(path, roster)
+        self.assert_draw(path, roster)
         withdrawn = self.call("POST", path + "/dropout", 200, "Priya", {}).json()
         self.assertEqual(withdrawn["status"], "pending_approval")
-        self.assertIn(withdrawn["repair_method"], {"direct", "backtracking"})
-        departed_id = roster.pop("Priya")
+        self.assertEqual(withdrawn["repair_method"], "fresh")
+        roster.pop("Priya")
         self.assert_roster(path, roster, "pending_approval")
         for name in roster:
             self.call("GET", path + "/assignment", 409, name)
         self.approve_pending(path)
         self.assert_roster(path, roster, "drawn")
-        repaired = self.assert_draw(path, roster)
-        if withdrawn["repair_method"] == "direct":
-            expected = {
-                giver: original[departed_id] if recipient == departed_id else recipient
-                for giver, recipient in original.items() if giver != departed_id
-            }
-            self.assertEqual(repaired, expected)
+        self.assert_draw(path, roster)
         self.call("GET", path + "/assignment", 404, "Priya")
 
     def test_recovery_by_explicitly_clearing_restrictions(self):
@@ -178,7 +189,9 @@ class BackendWorkflowTests(unittest.TestCase):
         self.assertEqual(self.call("GET", path + "/restrictions", 200, "Sasmita").json(), rules)
         self.call("GET", path + "/assignment", 409, "Sasmita")
         self.call("PUT", path + "/replacement", 200, "Sasmita", {"email": self.emails["Maya"]})
-        recovered = self.call("POST", path + "/draw", 200, "Sasmita", {"recovery_pairs": []}).json()
+        self.call("PUT", path + "/restrictions", 200, "Sasmita", {"pairs": []})
+        self.call("POST", path + "/restrictions/finalise", 200, "Sasmita")
+        recovered = self.call("POST", path + "/draw", 200, "Sasmita", {}).json()
         self.assertEqual(recovered["status"], "pending_approval")
         self.approve_pending(path)
         self.assertEqual(self.call("GET", path + "/restrictions", 200, "Sasmita").json(), {"pairs": []})

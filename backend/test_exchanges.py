@@ -48,8 +48,25 @@ class ExchangeTests(unittest.TestCase):
                 self.headers[user] = {"Authorization": f"Bearer {token}"}
 
     def request(self, method, path, user="a", body=None):
+        self.finalise_before_draw(method, path, user)
         options = {"json": body} if body is not None else {}
         return self.client.request(method, path, headers=self.headers.get(user, {}), **options)
+
+    def finalise_before_draw(self, method, path, user):
+        if method != "POST" or not (path.endswith("/draw") or path.endswith("/approve")):
+            return
+        group_path = path.split("/draws/")[0] if path.endswith("/approve") else path[:-5]
+        headers = self.headers.get(user, {})
+        summary = self.client.get(group_path, headers=headers)
+        if summary.status_code != 200:
+            return
+        group = summary.json()
+        if (
+            group["is_organiser"]
+            and not group["restrictions_finalised"]
+            and group["status"] in {"open", "needs_repair", "pending_approval"}
+        ):
+            self.client.post(group_path + "/restrictions/finalise", headers=headers)
 
     def create_group(self, members="abcd", organiser="a", name="December gifts"):
         response = self.request(
@@ -110,9 +127,10 @@ class ExchangeTests(unittest.TestCase):
             connection.execute(
                 """
                 UPDATE "groups" SET current_draw_version_id = ?, draw_completed = 1, needs_repair = 0
+                    , restrictions_finalised_at = ?, restrictions_finalised_revision = draw_revision
                 WHERE id = ?
                 """,
-                (draw_version_id, group_id),
+                (draw_version_id, now, group_id),
             )
 
     def approve_pending(self, group_id, user="a"):
@@ -176,7 +194,8 @@ class ExchangeTests(unittest.TestCase):
         detail = self.request("GET", path).json()
         detail["participants"] = [{"id": p["id"], "name": p["name"]} for p in detail["participants"]]
         self.assertEqual(detail, {
-            **group, "status": "drawn", "draw_completed": True, "participant_count": len(ids),
+            **group, "status": "drawn", "draw_completed": True, "restrictions_finalised": True,
+            "participant_count": len(ids),
             "participants": [{"id": pid, "name": PEOPLE[user]} for user, pid in ids.items()],
         })
 
@@ -220,7 +239,7 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(self.request("POST", path + "/draw").status_code, 200)
         self.assert_valid_matches(group["id"], [ids[user] for user in "acd"])
 
-    def test_self_dropout_direct_repair_preserves_other_matches_and_is_idempotent(self):
+    def test_self_dropout_fresh_matching_preserves_valid_pairs_and_is_idempotent(self):
         group, ids = self.create_group()
         group_id = group["id"]
         path = f"/groups/{group_id}"
@@ -228,7 +247,7 @@ class ExchangeTests(unittest.TestCase):
         dropped = self.request("POST", path + "/dropout", "b")
         self.assertEqual(dropped.status_code, 200)
         self.assertEqual(dropped.json()["status"], "pending_approval")
-        self.assertEqual(dropped.json()["repair_method"], "direct")
+        self.assertEqual(dropped.json()["repair_method"], "fresh")
         preserved = {ids["a"]: ids["c"], ids["c"]: ids["d"], ids["d"]: ids["a"]}
         self.assertEqual(self.assignments(group_id), {})
         self.assertEqual(self.request("GET", path + "/assignment", "a").status_code, 409)
@@ -243,7 +262,7 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(self.request("GET", path + "/wishlist", "b").status_code, 404)
         self.assertEqual(self.request("GET", path + "/assignment").json()["recipient"]["id"], ids["c"])
 
-    def test_organiser_removal_uses_backtracking_when_direct_repair_is_forbidden(self):
+    def test_organiser_removal_uses_fresh_matching_when_prior_pairs_are_forbidden(self):
         group, ids = self.create_group("abcde")
         group_id = group["id"]
         path = f"/groups/{group_id}"
@@ -252,7 +271,7 @@ class ExchangeTests(unittest.TestCase):
         self.save_cycle(group_id, ids, "abcde")
         response = self.request("POST", path + "/dropout", body={"participant_id": ids["b"]})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["repair_method"], "backtracking")
+        self.assertEqual(response.json()["repair_method"], "fresh")
         self.assertEqual(response.json()["status"], "pending_approval")
         self.approve_pending(group_id)
         self.assert_valid_matches(group_id, [ids[user] for user in "acde"], [pair])
@@ -282,14 +301,20 @@ class ExchangeTests(unittest.TestCase):
             self.request("POST", "/groups/join", "e", {"invitation_code": group["invitation_code"]}).status_code,
             409,
         )
-        self.assertEqual(self.request("PUT", path + "/restrictions", body={"pairs": []}).status_code, 409)
         self.assertEqual(self.request("POST", path + "/draw").status_code, 409)
         failed_recovery = self.request(
             "POST", path + "/draw", body={"recovery_pairs": [[ids["a"], ids["d"]]]}
         )
         self.assertEqual(failed_recovery.status_code, 409)
         self.assertEqual(self.request("GET", path + "/restrictions").json(), {"pairs": [pair]})
-        recovered = self.request("POST", path + "/draw", body={"recovery_pairs": []})
+        self.assertEqual(self.request("PUT", path + "/restrictions", body={"pairs": []}).status_code, 200)
+        self.assertFalse(self.request("GET", path).json()["restrictions_finalised"])
+        self.assertEqual(
+            self.client.post(path + "/draw", headers=self.headers["a"], json={}).status_code,
+            409,
+        )
+        self.request("POST", path + "/restrictions/finalise")
+        recovered = self.request("POST", path + "/draw", body={})
         self.assertEqual(recovered.status_code, 200)
         self.assertEqual(recovered.json()["status"], "pending_approval")
         self.approve_pending(group_id)
@@ -394,7 +419,7 @@ class ExchangeTests(unittest.TestCase):
         path = f"/groups/{group['id']}"
         self.create_group(organiser="b", members="b")  # Same name, so B cannot take ownership.
         self.save_cycle(group["id"], ids, "abcd")
-        self.assertEqual(self.request("POST", path + "/dropout").json()["repair_method"], "direct")
+        self.assertEqual(self.request("POST", path + "/dropout").json()["repair_method"], "fresh")
         self.assertFalse(self.request("GET", path, "b").json()["is_organiser"])
         self.assertTrue(self.request("GET", path, "c").json()["is_organiser"])
         self.assertEqual(self.request("GET", path + "/restrictions", "c").status_code, 200)
@@ -439,6 +464,7 @@ class ExchangeTests(unittest.TestCase):
     def test_simultaneous_draws_only_save_one_mapping(self):
         group, ids = self.create_group()
         path = f"/groups/{group['id']}/draw"
+        self.request("POST", f"/groups/{group['id']}/restrictions/finalise")
         barrier = Barrier(2, timeout=5)
 
         def draw():
@@ -453,6 +479,7 @@ class ExchangeTests(unittest.TestCase):
     def test_simultaneous_draw_and_dropout_leave_only_active_assignments(self):
         group, ids = self.create_group("abc")
         path = f"/groups/{group['id']}"
+        self.request("POST", path + "/restrictions/finalise")
         barrier = Barrier(2, timeout=5)
 
         def submit(user, endpoint):
@@ -462,9 +489,16 @@ class ExchangeTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as executor:
             draw = executor.submit(submit, "a", "/draw")
             dropout = executor.submit(submit, "b", "/dropout")
-            self.assertEqual(draw.result(), 200)
+            self.assertIn(draw.result(), {200, 409})
             self.assertEqual(dropout.result(), 200)
-        if self.request("GET", path).json()["status"] == "pending_approval":
+        status = self.request("GET", path).json()["status"]
+        if status == "open":
+            self.request("POST", path + "/restrictions/finalise")
+            status = self.request("POST", path + "/draw").json()["status"]
+        if status == "needs_repair":
+            self.assertEqual(self.request("POST", path + "/draw").json()["status"], "pending_approval")
+            status = "pending_approval"
+        if status == "pending_approval":
             self.approve_pending(group["id"])
         self.assert_valid_matches(group["id"], [ids["a"], ids["c"]])
 
@@ -481,6 +515,6 @@ class ExchangeTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as executor:
             responses = list(executor.map(withdraw, ("b", "c")))
         self.assertTrue(all(response["outcome"] == "withdrawn" for response in responses))
-        self.assertTrue(all(response["repair_method"] == "direct" for response in responses))
+        self.assertTrue(all(response["repair_method"] == "fresh" for response in responses))
         self.approve_pending(group["id"])
         self.assert_valid_matches(group["id"], [ids[user] for user in "ade"])

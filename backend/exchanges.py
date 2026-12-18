@@ -1,10 +1,10 @@
 """Draw names, reveal one recipient at a time, and repair withdrawals."""
 
 from datetime import date, datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field, StringConstraints
 
 from backend.database import connect_database
 from backend.exchange_activity import (
@@ -21,16 +21,19 @@ from backend.groups import (
     GroupID,
     GroupInput,
     ParticipantID,
-    active_forbidden_pairs,
+    active_matching_pairs,
     budget_amount,
     exchange_status,
     ensure_exchange_open,
     member_group,
     organiser_group,
     replace_restrictions,
+    restrictions_finalised,
 )
-from backend.matching import ImpossibleMatchingError, draw_assignments, repair_dropout, validate_assignment
+from backend.matching import ImpossibleMatchingError, draw_assignments, validate_assignment
 from backend.preferences import active_directional_pairs
+from backend.redraw_requests import cancel_redraw_requests_for_participant
+from backend.restriction_requests import cancel_pending_requests_for_participant
 
 
 router = APIRouter(
@@ -78,7 +81,13 @@ class DropoutResult(BaseModel):
     status: ExchangeStatus | None
     draw_version_id: int | None = None
     outcome: Literal["withdrawn", "already_withdrawn"] = "withdrawn"
-    repair_method: Literal["direct", "backtracking"] | None = None
+    repair_method: Literal["fresh"] | None = None
+
+
+class RedrawInput(BaseModel):
+    confirmed: Literal[True]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    expected_draw_version_id: Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 
 
 GiftProgressStatus = Literal["planning", "purchased", "wrapped", "ready_to_give"]
@@ -110,7 +119,7 @@ def active_participant_ids(connection, group_id):
 
 def matching_pairs(connection, group_id):
     # The standalone algorithms use string IDs and apply each pair in both directions.
-    return [(str(first), str(second)) for first, second in active_forbidden_pairs(connection, group_id)]
+    return [(str(first), str(second)) for first, second in active_matching_pairs(connection, group_id)]
 
 
 def save_assignments(connection, group_id, assignments):
@@ -133,7 +142,7 @@ def version_assignments(connection, group_id, draw_version_id):
 
 
 def create_draw_version(
-    connection, group_id, assignments, *, actor_id, status, source_version_id=None
+    connection, group_id, assignments, *, actor_id, status, source_version_id=None, redraw_reason=None
 ):
     group = connection.execute(
         'SELECT draw_revision FROM "groups" WHERE id = ?', (group_id,)
@@ -148,13 +157,13 @@ def create_draw_version(
         """
         INSERT INTO draw_versions (
             group_id, version_number, status, created_at, created_by, approved_at,
-            participant_count, roster_revision, source_version_id
+            participant_count, roster_revision, source_version_id, redraw_reason
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             group_id, version_number, status, now, actor_id, approved_at,
-            len(assignments), group["draw_revision"], source_version_id,
+            len(assignments), group["draw_revision"], source_version_id, redraw_reason,
         ),
     )
     draw_version_id = result.lastrowid
@@ -267,6 +276,20 @@ def draw(group_id: GroupID, request: Request, user: CurrentUser, data: DrawInput
         status = exchange_status(group)
         if status not in {"open", "needs_repair"}:
             raise HTTPException(status_code=409, detail="This exchange is not ready for a draw.")
+        pending_request = connection.execute(
+            "SELECT 1 FROM restriction_requests WHERE group_id = ? AND status = 'pending' LIMIT 1",
+            (group_id,),
+        ).fetchone()
+        if pending_request is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Resolve all pending restriction requests before drawing.",
+            )
+        if not restrictions_finalised(group):
+            raise HTTPException(
+                status_code=409,
+                detail="The organiser must finalise restrictions before drawing.",
+            )
         if status == "open":
             enforce_deadline(group, "draw_deadline", "draw")
         if data is not None and data.recovery_pairs is not None:
@@ -276,10 +299,19 @@ def draw(group_id: GroupID, request: Request, user: CurrentUser, data: DrawInput
                 )
         connection.execute("SAVEPOINT draw_attempt")
         if data is not None and data.recovery_pairs is not None:
-            replace_restrictions(connection, group_id, data.recovery_pairs)
-            connection.execute(
-                'UPDATE "groups" SET draw_revision = draw_revision + 1 WHERE id = ?', (group_id,)
-            )
+            previous = {
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT first_participant_id, second_participant_id FROM restrictions WHERE group_id = ?",
+                    (group_id,),
+                )
+            }
+            replacement = set(replace_restrictions(connection, group_id, data.recovery_pairs))
+            if previous != replacement:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Update recovery restrictions and finalise them before retrying the draw.",
+                )
         try:
             assignments = draw_assignments(
                 active_participant_ids(connection, group_id),
@@ -367,6 +399,94 @@ def draw(group_id: GroupID, request: Request, user: CurrentUser, data: DrawInput
     return result
 
 
+@router.post("/{group_id}/redraw", response_model=DrawResult)
+def general_redraw(
+    group_id: GroupID,
+    data: RedrawInput,
+    request: Request,
+    user: CurrentUser,
+):
+    with connect_database(request.app.state.database_path, write=True) as connection:
+        group = organiser_group(
+            connection,
+            user.id,
+            group_id,
+            message="Only the organiser can redraw names.",
+        )
+        if exchange_status(group) != "drawn":
+            raise HTTPException(status_code=409, detail="A general redraw requires an active approved draw.")
+        if group["current_draw_version_id"] != data.expected_draw_version_id:
+            raise HTTPException(status_code=409, detail="The active draw version has changed.")
+        if not restrictions_finalised(group):
+            raise HTTPException(status_code=409, detail="The organiser must finalise restrictions before redrawing.")
+        pending_request = connection.execute(
+            "SELECT 1 FROM restriction_requests WHERE group_id = ? AND status = 'pending' LIMIT 1",
+            (group_id,),
+        ).fetchone()
+        if pending_request is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Resolve all pending restriction requests before redrawing.",
+            )
+
+        participants = active_participant_ids(connection, group_id)
+        previous = version_assignments(connection, group_id, data.expected_draw_version_id)
+        pairs = matching_pairs(connection, group_id)
+        directional = active_directional_pairs(connection, group_id)
+        valid = validate_assignment(
+            previous,
+            participants,
+            pairs,
+            directional_pairs=directional,
+        )
+        if not valid:
+            raise HTTPException(status_code=409, detail="The current draw is no longer valid for this roster.")
+        try:
+            assignments = draw_assignments(
+                participants,
+                pairs,
+                preferred=previous,
+                directional_pairs=directional,
+                max_preserved=len(participants) - 1,
+            )
+        except (ImpossibleMatchingError, ValueError):
+            raise HTTPException(
+                status_code=409,
+                detail="No alternative valid matching exists; the current draw remains active.",
+            ) from None
+
+        connection.execute(
+            "UPDATE draw_versions SET status = 'superseded' WHERE group_id = ? AND id = ? AND status = 'active'",
+            (group_id, data.expected_draw_version_id),
+        )
+        new_version_id = create_draw_version(
+            connection,
+            group_id,
+            assignments,
+            actor_id=user.id,
+            status="active",
+            source_version_id=data.expected_draw_version_id,
+            redraw_reason=data.reason,
+        )
+        save_assignments(connection, group_id, assignments)
+        connection.execute(
+            """
+            UPDATE "groups" SET current_draw_version_id = ?, draw_completed = 1, needs_repair = 0
+            WHERE id = ?
+            """,
+            (new_version_id, group_id),
+        )
+        event_id = record_activity(connection, group_id, "draw_redrawn", user.id)
+        notify_active_members(
+            connection,
+            group_id,
+            event_id,
+            "draw_active",
+            f"group:{group_id}:draw:{new_version_id}",
+        )
+    return DrawResult(group_id=group_id, status="drawn")
+
+
 @router.get("/{group_id}/draws/pending", response_model=PendingDraw)
 def get_pending_draw(group_id: GroupID, request: Request, user: CurrentUser):
     with connect_database(request.app.state.database_path) as connection:
@@ -426,6 +546,11 @@ def approve_draw(group_id: GroupID, draw_version_id: GroupID, request: Request, 
         ).fetchone()
         if version is None:
             raise HTTPException(status_code=409, detail="This draw is no longer pending.")
+        if not restrictions_finalised(group):
+            raise HTTPException(
+                status_code=409,
+                detail="The organiser must finalise restrictions before approving this recovery draw.",
+            )
         if not candidate_is_current(connection, group, version):
             connection.execute(
                 "UPDATE draw_versions SET status = 'superseded' WHERE group_id = ? AND id = ?",
@@ -633,19 +758,6 @@ def transfer_organiser(connection, group_id, group, departing_id):
     set_group_owner(connection, group_id, group["owner_id"], successor["user_id"], successor["id"])
 
 
-def repair_saved_draw(connection, group_id, departing_id, previous):
-    """Use the active roster before withdrawal when validating the previous draw."""
-    if set(previous) != set(active_participant_ids(connection, group_id)):
-        return {}, None
-    try:
-        return repair_dropout(
-            previous, str(departing_id), matching_pairs(connection, group_id),
-            directional_pairs=active_directional_pairs(connection, group_id),
-        )
-    except (ImpossibleMatchingError, ValueError):
-        return {}, None
-
-
 @router.post("/{group_id}/dropout", response_model=DropoutResult)
 def dropout(group_id: GroupID, request: Request, user: CurrentUser, data: DropoutInput | None = None):
     """Withdraw yourself or, as organiser, remove a participant."""
@@ -684,26 +796,30 @@ def dropout(group_id: GroupID, request: Request, user: CurrentUser, data: Dropou
         if departing["user_id"] == group["owner_id"]:
             transfer_organiser(connection, group_id, group, departing_id)
 
+        cancel_pending_requests_for_participant(connection, group_id, departing_id, user.id)
+        cancel_redraw_requests_for_participant(connection, group_id, departing_id, user.id)
         repair_method = None
         pending_version_id = None
-        assignments = {}
         previous_version_id = None
         source_version_id = group["recovery_source_version_id"]
         if status == "drawn":
             previous_version_id = group["current_draw_version_id"]
             source_version_id = previous_version_id
-            assignments = version_assignments(connection, group_id, previous_version_id)
-            repaired, repair_method = repair_saved_draw(
-                connection, group_id, departing_id, assignments
-            )
+            preferences_version_id = previous_version_id
         elif status == "pending_approval":
             previous_version_id = group["pending_draw_version_id"]
-            assignments = version_assignments(connection, group_id, previous_version_id)
-            repaired, repair_method = repair_saved_draw(
-                connection, group_id, departing_id, assignments
-            )
+            preferences_version_id = previous_version_id
+            if source_version_id is None:
+                source_version_id = previous_version_id
+        elif status == "needs_repair":
+            preferences_version_id = source_version_id
         else:
-            repaired = {}
+            preferences_version_id = None
+        preferences = (
+            version_assignments(connection, group_id, preferences_version_id)
+            if preferences_version_id is not None
+            else {}
+        )
 
         if previous_version_id is not None:
             connection.execute(
@@ -713,7 +829,6 @@ def dropout(group_id: GroupID, request: Request, user: CurrentUser, data: Dropou
                 """,
                 (group_id, previous_version_id),
             )
-            set_recovery_preferences(connection, group_id, repaired or assignments)
             connection.execute(
                 """
                 UPDATE "groups" SET current_draw_version_id = NULL, pending_draw_version_id = NULL,
@@ -726,20 +841,58 @@ def dropout(group_id: GroupID, request: Request, user: CurrentUser, data: Dropou
             save_assignments(connection, group_id, {})
         else:
             connection.execute(
-                'UPDATE "groups" SET draw_revision = draw_revision + 1 WHERE id = ?', (group_id,)
+                """
+                UPDATE "groups" SET current_draw_version_id = NULL, pending_draw_version_id = NULL,
+                    recovery_source_version_id = ?, draw_completed = 0, needs_repair = ?,
+                    draw_revision = draw_revision + 1
+                WHERE id = ?
+                """,
+                (source_version_id, int(status == "needs_repair"), group_id),
             )
+            if source_version_id is not None:
+                save_assignments(connection, group_id, {})
         connection.execute("UPDATE participants SET active = 0 WHERE id = ?", (departing_id,))
         connection.execute(
             "UPDATE participants SET preferred_recipient_id = NULL, replacement_preparing = 0 WHERE id = ?",
             (departing_id,),
         )
+        remaining_participants = active_participant_ids(connection, group_id)
+        remaining_ids = set(remaining_participants)
+        preferences = {
+            giver: recipient
+            for giver, recipient in preferences.items()
+            if giver in remaining_ids and recipient in remaining_ids
+        }
+        had_draw = previous_version_id is not None or source_version_id is not None
+        if had_draw:
+            set_recovery_preferences(connection, group_id, preferences)
         record_activity(connection, group_id, "member_departed", user.id, departing_id)
-        if previous_version_id is not None:
-            record_activity(connection, group_id, "draw_invalidated", user.id, departing_id)
-            event_id = record_activity(
-                connection, group_id, "draw_repair_attempted", user.id, departing_id
+        if had_draw:
+            revision = connection.execute(
+                'SELECT draw_revision FROM "groups" WHERE id = ?', (group_id,)
+            ).fetchone()["draw_revision"]
+            invalidated_event_id = record_activity(connection, group_id, "draw_invalidated", user.id)
+            notify_active_members(
+                connection,
+                group_id,
+                invalidated_event_id,
+                "draw_invalidated",
+                f"group:{group_id}:draw-invalidated:{revision}",
             )
-            if repair_method is not None:
+            event_id = record_activity(
+                connection, group_id, "draw_repair_attempted", user.id
+            )
+            try:
+                repaired = draw_assignments(
+                    remaining_participants,
+                    matching_pairs(connection, group_id),
+                    preferred=preferences,
+                    directional_pairs=active_directional_pairs(connection, group_id),
+                )
+                repair_method = "fresh"
+            except (ImpossibleMatchingError, ValueError):
+                repaired = {}
+            if repair_method == "fresh":
                 pending_version_id = create_draw_version(
                     connection,
                     group_id,
@@ -767,9 +920,6 @@ def dropout(group_id: GroupID, request: Request, user: CurrentUser, data: Dropou
                     f"group:{group_id}:approval:{pending_version_id}",
                 )
             else:
-                revision = connection.execute(
-                    'SELECT draw_revision FROM "groups" WHERE id = ?', (group_id,)
-                ).fetchone()["draw_revision"]
                 notify_organiser(
                     connection,
                     group_id,

@@ -30,10 +30,27 @@ class ActivityNotificationAPITests(unittest.TestCase):
             self.headers[name] = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     def request(self, method, path, user="Owner", body=None, status=200):
+        self.finalise_before_draw(method, path, user)
         options = {"json": body} if body is not None else {}
         response = self.client.request(method, path, headers=self.headers[user], **options)
         self.assertEqual(response.status_code, status, f"{method} {path}: {response.text}")
         return response.json() if response.content else None
+
+    def finalise_before_draw(self, method, path, user):
+        if method != "POST" or not (path.endswith("/draw") or path.endswith("/approve")):
+            return
+        group_path = path.split("/draws/")[0] if path.endswith("/approve") else path[:-5]
+        headers = self.headers[user]
+        summary = self.client.get(group_path, headers=headers)
+        if summary.status_code != 200:
+            return
+        group = summary.json()
+        if (
+            group["is_organiser"]
+            and not group["restrictions_finalised"]
+            and group["status"] in {"open", "needs_repair", "pending_approval"}
+        ):
+            self.client.post(group_path + "/restrictions/finalise", headers=headers)
 
     def create_group(self, members=("Member",)):
         group = self.request(
@@ -116,14 +133,16 @@ class ActivityNotificationAPITests(unittest.TestCase):
         self.assertEqual(departure["status"], "pending_approval")
         owner_notices = self.request("GET", "/notifications")["notifications"]
         self.assertIn("approval_required", [notice["type"] for notice in owner_notices])
+        self.assertIn("draw_invalidated", [notice["type"] for notice in owner_notices])
         member_notices = self.request("GET", "/notifications", "Member")["notifications"]
         self.assertNotIn("approval_required", [notice["type"] for notice in member_notices])
+        self.assertIn("draw_invalidated", [notice["type"] for notice in member_notices])
         departed_notices = self.request("GET", "/notifications", "Dan")["notifications"]
         self.assertEqual([notice["type"] for notice in departed_notices], ["draw_active"])
 
         pending = self.request("GET", path + "/draws/pending")
         self.request("POST", path + f"/draws/{pending['draw_version_id']}/approve", body={})
-        self.assertEqual(self.request("GET", "/notifications/unread-count")["unread_count"], 2)
+        self.assertEqual(self.request("GET", "/notifications/unread-count")["unread_count"], 3)
         for member in ("Owner", "Member", "Cara"):
             notices = self.request("GET", "/notifications", member)["notifications"]
             self.assertEqual([notice["type"] for notice in notices].count("draw_active"), 2)
@@ -140,7 +159,7 @@ class ActivityNotificationAPITests(unittest.TestCase):
         )
         self.assertEqual(len(next_page["notifications"]), 1)
         self.assertEqual(
-            self.request("PATCH", "/notifications/read-all")["updated_count"], 2
+            self.request("PATCH", "/notifications/read-all")["updated_count"], 3
         )
         self.assertEqual(self.request("PATCH", "/notifications/read-all")["updated_count"], 0)
         self.assertEqual(self.request("GET", "/notifications/unread-count")["unread_count"], 0)
@@ -190,6 +209,7 @@ class ActivityNotificationAPITests(unittest.TestCase):
                 END
                 """
             )
+        self.request("POST", path + "/restrictions/finalise")
         with self.assertRaises(sqlite3.IntegrityError):
             self.client.post(path + "/draw", headers=self.headers["Owner"], json={})
         with connect_database(self.database) as connection:
@@ -234,6 +254,10 @@ class ActivityNotificationMigrationTests(unittest.TestCase):
         self.empty_migration = folder / "empty.sql"
         self.empty_migration.touch()
         with patch("backend.database.NOTIFICATIONS_MIGRATION", self.empty_migration), \
+             patch("backend.database.RESTRICTION_REQUESTS_MIGRATION", self.empty_migration), \
+             patch("backend.database.RESTRICTION_FINALISATION_MIGRATION", self.empty_migration), \
+             patch("backend.database.GENERAL_REDRAW_MIGRATION", self.empty_migration), \
+             patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", self.empty_migration), \
              patch("backend.database.SCHEMA_VERSION", 9):
             initialize_database(self.database)
             initialize_database(self.database)
@@ -253,7 +277,7 @@ class ActivityNotificationMigrationTests(unittest.TestCase):
     def test_v9_migration_preserves_activity_and_database_integrity(self):
         initialize_database(self.database)
         with connect_database(self.database) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             event = connection.execute(

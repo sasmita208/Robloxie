@@ -51,7 +51,14 @@ def validate_assignment(assignments, participants, forbidden_pairs=(), direction
     return all(recipient not in blocked[giver] for giver, recipient in assignments.items())
 
 
-def _draw(participants, blocked, preferred=None, *, maximize_preserved=False):
+def _draw(
+    participants,
+    blocked,
+    preferred=None,
+    *,
+    maximize_preserved=False,
+    max_preserved=None,
+):
     if len(participants) < 2:
         raise ImpossibleMatchingError("At least two participants are needed for a draw.")
 
@@ -73,13 +80,16 @@ def _draw(participants, blocked, preferred=None, *, maximize_preserved=False):
 
     assignments = {}
 
-    def search(remaining_givers, unused_recipients, minimum_kept):
+    def search(remaining_givers, unused_recipients, minimum_kept, maximum_kept):
+        if maximum_kept is not None and maximum_kept < 0:
+            return False
         if not remaining_givers:
             return minimum_kept <= 0
 
-        if minimum_kept > 0 and sum(
+        possible_kept = sum(
             valid_preferences.get(giver) in unused_recipients for giver in remaining_givers
-        ) < minimum_kept:
+        )
+        if minimum_kept > possible_kept:
             return False
 
         available = {
@@ -95,24 +105,46 @@ def _draw(participants, blocked, preferred=None, *, maximize_preserved=False):
         next_givers = [person for person in remaining_givers if person != giver]
         for recipient in available[giver]:
             assignments[giver] = recipient
-            kept = valid_preferences.get(giver) == recipient
-            if search(next_givers, unused_recipients - {recipient}, minimum_kept - kept):
+            kept = int(valid_preferences.get(giver) == recipient)
+            if search(
+                next_givers,
+                unused_recipients - {recipient},
+                minimum_kept - kept,
+                None if maximum_kept is None else maximum_kept - kept,
+            ):
                 return True
             del assignments[giver]
         return False
 
-    # Recovery tries the highest possible number of old matches first.
-    target = len(valid_preferences) if maximize_preserved else 0
+    if max_preserved is not None and (type(max_preserved) is not int or max_preserved < 0):
+        raise ValueError("The maximum preserved-assignment count must be a non-negative integer.")
+    maximum = min(max_preserved, len(valid_preferences)) if max_preserved is not None else None
+    target = min(len(valid_preferences), maximum) if maximum is not None else len(valid_preferences)
+    if not maximize_preserved:
+        target = 0
     for minimum_kept in range(target, -1, -1):
-        if search(givers, set(participants), minimum_kept):
+        if search(givers, set(participants), minimum_kept, maximum):
             return assignments
     raise ImpossibleMatchingError("No complete draw satisfies these forbidden pairs.")
 
 
-def draw_assignments(participants, forbidden_pairs=(), *, preferred=None, directional_pairs=()):
-    """Assign unique recipients, keeping as many preferred pairs as possible."""
+def draw_assignments(
+    participants,
+    forbidden_pairs=(),
+    *,
+    preferred=None,
+    directional_pairs=(),
+    max_preserved=None,
+):
+    """Assign unique recipients while optionally limiting preserved preferred pairs."""
     blocked = _validate_rules(participants, forbidden_pairs, directional_pairs)
-    return _draw(participants, blocked, preferred=preferred, maximize_preserved=True)
+    return _draw(
+        participants,
+        blocked,
+        preferred=preferred,
+        maximize_preserved=True,
+        max_preserved=max_preserved,
+    )
 
 
 def repair_dropout(assignments, dropout, forbidden_pairs=(), *, directional_pairs=()):

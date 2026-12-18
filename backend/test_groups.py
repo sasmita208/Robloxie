@@ -90,9 +90,11 @@ class GroupTests(unittest.TestCase):
                 "exchange_date": GROUP["exchange_date"], "is_organiser": True,
                 "participant_id": group["participant_id"], "invitation_code": group["invitation_code"],
                 "draw_completed": False,
+                "restrictions_finalised": False,
                 "status": "open",
                 "description": None, "currency": "INR", "time_zone": "UTC",
-                "wishlist_deadline": None, "restrictions_deadline": None, "draw_deadline": None,
+                "wishlist_deadline": None, "gift_preparation_deadline": None,
+                "restrictions_deadline": None, "draw_deadline": None,
                 "organiser_id": "asha", "participant_count": 1,
             },
         )
@@ -219,6 +221,10 @@ class GroupTests(unittest.TestCase):
         group_id = group["id"]
         url = f"/groups/{group_id}/restrictions"
         first, second = group["participant_id"], member["participant_id"]
+        finalised = self.client.post(
+            f"/groups/{group_id}/restrictions/finalise", headers=self.headers["asha"]
+        )
+        self.assertEqual(finalised.status_code, 200, finalised.text)
         drawn = self.client.post(f"/groups/{group_id}/draw", json={}, headers=self.headers["asha"])
         self.assertEqual(drawn.status_code, 200, drawn.text)
         with connect_database(self.database_path) as connection:

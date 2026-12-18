@@ -20,6 +20,10 @@ Use `-p test_draw_versions.py` for Milestone 4 HTTP and migration tests. These c
 
 Use `-p test_activity_notifications.py` for Milestone 5 activity-feed permissions, private notifications, read/unread operations, deduplication, and schema migration/rollback.
 
+Use `-p test_draw_versions.py` and `-p test_database.py` for Milestone 7 redraw requests, version-aware general redraw, dropout rematching, assignment-progress preservation and migration integrity.
+
+Use `-p test_reminders.py` for reminder time zones, preference privacy, missed/obsolete reminders, concurrent deduplication, deadline changes, and migration integrity.
+
 ## Run the local FastAPI server
 
 Run these commands in PowerShell from the Robloxie repository root. Create the virtual environment first if `.venv` is missing.
@@ -52,7 +56,7 @@ Start the server. Use **Ctrl+C** in its terminal before starting another instanc
 .\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-Startup applies the base [schema.sql](schema.sql) and versioned migrations in [migrations/](migrations/) to `backend/secret_santa.sqlite3`. Existing users and group data stay in the same file. [database.py](database.py) enables foreign keys and starts a SQLite write transaction before each mutation that depends on current state. Schema version 6 added avatar settings and sessions. [Migration 007](migrations/007_exchange_management.sql) adds exchange settings, archiving, invitation lifecycle and activity. [Migration 008](migrations/008_participant_preferences.sql) adds structured wishlist items and private directional restrictions. [Migration 009](migrations/009_draw_versions.sql) adds historical draw versions and giver-only gift progress. [Migration 010](migrations/010_notifications.sql) adds account-private notifications and deduplication. Existing exchange currency and invitation expiry remain unset, with UTC used for deadlines until changed. [auth.py](auth.py) handles signup, sign-in, token validation and logout. [profiles.py](profiles.py) serves the profile routes. [profile_photos.py](profile_photos.py) validates and stores the image files.
+Startup applies the base [schema.sql](schema.sql) and versioned migrations in [migrations/](migrations/) to `backend/secret_santa.sqlite3`. Existing users and group data stay in the same file. [database.py](database.py) enables foreign keys and starts a SQLite write transaction before each mutation that depends on current state. The schema is version 14. Migration 013 adds participant redraw requests and internal general-redraw reasons. Migration 014 adds the optional gift-preparation deadline, private notification preferences, persistent reminder delivery state, and allows private reminder notifications without shared activity links; existing notification records are preserved. Schema version 6 added avatar settings and sessions. [Migration 007](migrations/007_exchange_management.sql) adds exchange settings, archiving, invitation lifecycle and activity. [Migration 008](migrations/008_participant_preferences.sql) adds structured wishlist items and private directional restrictions. [Migration 009](migrations/009_draw_versions.sql) adds historical draw versions and giver-only gift progress. [Migration 010](migrations/010_notifications.sql) adds account-private notifications and deduplication. Existing exchange currency and invitation expiry remain unset, with UTC used for deadlines until changed. [auth.py](auth.py) handles signup, sign-in, token validation and logout. [profiles.py](profiles.py) serves the profile routes. [profile_photos.py](profile_photos.py) validates and stores the image files.
 
 ### Database tables
 
@@ -60,7 +64,7 @@ Startup applies the base [schema.sql](schema.sql) and versioned migrations in [m
 | --- | --- |
 | `users` | Profiles with a unique, case-insensitive email, an Argon2id password hash, a preset avatar fallback and an optional photo key. |
 | `auth_sessions` | Revocable login sessions with a user ID and expiration time. |
-| `groups` | Exchange settings, calendar deadlines and time zone, organiser, current invitation, draw state, and optional archive metadata. A group name is unique per organiser. |
+| `groups` | Exchange settings, calendar deadlines including optional gift preparation, time zone, organiser, current invitation, draw state, and optional archive metadata. A group name is unique per organiser. |
 | `participants` | Group memberships and active status. A user can join a given group once. |
 | `wishlists` | One wishlist per participant. |
 | `wishlist_items` | Structured items owned by a participant, with a stable numeric item ID and estimated prices stored as cents. |
@@ -70,7 +74,10 @@ Startup applies the base [schema.sql](schema.sql) and versioned migrations in [m
 | `draw_versions` | Version metadata and lifecycle state: active, pending approval, superseded or rejected. |
 | `draw_version_assignments` | Private immutable mapping rows for each draw version. No public API exposes complete or historical mappings. |
 | `gift_progress` | Private giver progress associated with a version and exact giver-recipient pair. |
-| `notifications` | Per-account private notification records linked to safe activity events, with read timestamps and per-user deduplication keys. |
+| `notifications` | Per-account private notification records, optionally linked to safe activity events, with read timestamps and per-user deduplication keys. Reminder notifications have no shared activity link. |
+| `notification_preferences` | Account-private reminder toggles. Missing rows use enabled-by-default preferences; essential draw/approval notifications are not configurable. |
+| `reminder_deliveries` | Persistent per-group, per-account and per-reminder deduplication state with the applicable deadline date and delivery/skip result. |
+| `redraw_requests` | Participant-owned redraw request lifecycle records, with one pending request per participant and exchange. |
 | `retired_invitation_codes` | Hashes of replaced codes. The generator checks these to avoid reviving an old link. |
 | `exchange_activity` | Privacy-safe lifecycle events with actor, optional affected member, and timestamp. Each event commits with its operation; no assignments, restrictions, wishlist content, or progress are stored in event details. |
 
@@ -87,7 +94,7 @@ See the [exact profile formats and status codes](API_CONTRACT.md#profile-and-ava
 
 ### Milestone 2 exchange integration
 
-- Use `POST /groups` to create and `PATCH /groups/{group_id}` to edit metadata. The three optional deadlines are calendar dates inclusive in the exchange's IANA time zone. Restrictions and wishlists are still the existing resources.
+- Use `POST /groups` to create and `PATCH /groups/{group_id}` to edit metadata. Wishlist, optional gift-preparation, restriction and draw deadlines are calendar dates inclusive in the exchange's IANA time zone. Restrictions and wishlists are still the existing resources.
 - Transfer with `POST /groups/{group_id}/ownership` and `{"organiser_participant_id":11}`. The previous organiser may then withdraw normally. Account UUIDs identify people and numeric participant IDs identify memberships.
 - Disband with `POST /groups/{group_id}/disband`. Current and former members use `GET /groups/archived` and `GET /groups/{group_id}/history` for safe metadata and activity. Assignment and group-photo access stop immediately.
 - Inspect, regenerate and revoke through GET, PUT and DELETE on `/groups/{group_id}/invitation`. Aditi's join form should accept 16 hexadecimal characters and keep the existing `/exchange/join?code=…` URL and join request. The code's status and the group's draw status both matter.
@@ -122,13 +129,34 @@ The existing activity table now powers `GET /groups/{group_id}/activity`, availa
 
 - Join, departure, ownership transfer, disband, wishlist completion, initial draw, invalidation, repair attempt, pending approval, approval/rejection and replacement recovery are recorded through the existing transaction-bound activity recorder.
 - Private notifications are exposed through `GET /notifications`, `GET /notifications/unread-count`, `PATCH /notifications/{notification_id}` with `{"read":true}`, and `PATCH /notifications/read-all`.
-- The organiser receives `approval_required` when a candidate awaits approval and `repair_required` when recovery remains necessary. Active members receive `draw_active` when an initial draw or approved recovery becomes active.
+- The organiser receives `approval_required` when a candidate awaits approval and `repair_required` when recovery remains necessary. Active members receive `draw_invalidated` after dropout and `draw_active` when an initial draw, general redraw or approved recovery becomes active.
 - Responses contain no actor identity, assignments, restrictions, wishlist content or gift progress. Notifications are committed atomically with the related activity and domain mutation; unique per-user event/deduplication constraints prevent repeats on retries.
 - Notification lists are newest-first and support `limit` (default 50, maximum 100) and exclusive `before_id` pagination. Notifications remain account-private after departure or disband.
 
 See the exact [activity and notification contracts](API_CONTRACT.md#activity-and-notifications) and [frontend adapter mappings](FRONTEND_ALIGNMENT.md#service-operations-and-endpoint-coverage). Notification UI and the frontend HTTP adapter are not implemented in the inspected frontend branch.
 
+### Milestone 7 general redraw and requests
+
+- Organisers call `POST /groups/{group_id}/redraw` with `{"confirmed":true,"reason":"...","expected_draw_version_id":7}`. It requires a current active approved draw and explicit restriction finalisation. The matcher must find a different valid overall assignment; success immediately supersedes the old version and activates a new one. If no alternative exists, **409** leaves the existing draw untouched.
+- Participant redraw requests are created without a body at `POST /groups/{group_id}/redraw-requests`. Participants can list/cancel only their own pending request; organisers can list all and decide via `PATCH`. Approval records a decision only and never triggers a redraw automatically.
+- Dropout now invalidates assignments immediately and computes a fresh matching across all remaining active participants. A successful candidate is `pending_approval`; an impossible rematch leaves `needs_repair`. This differs from general redraw, which leaves the active roster intact and activates immediately. Dropout approval separately requires organiser review and current restriction finalisation.
+- `draw_invalidated` notifications go to remaining active members; organisers receive redraw-request alerts and requesters receive private decisions. Request and redraw reasons, assignment mappings, personal selections and progress are omitted from shared activity and notifications.
+- Migration 013 adds the request table, indexes and internal `draw_versions.redraw_reason` column. Existing activity, notifications, versions, assignments and gift progress are preserved.
+
+See [general redraw and request JSON](API_CONTRACT.md#organiser-general-redraw) and the [frontend adapter mappings](FRONTEND_ALIGNMENT.md#service-operations-and-endpoint-coverage).
+
 See [draw-version request/response shapes](API_CONTRACT.md#draw-versions-assignment-and-dropout) and the [frontend adapter requirements](FRONTEND_ALIGNMENT.md#smallest-adapter-changes).
+
+### Milestone 8 scheduled reminders and preferences
+
+- Organisers may set or clear `gift_preparation_deadline` in group create/edit requests. It must be on or before the exchange date and, when a draw deadline exists, on or before that date.
+- The FastAPI lifecycle starts one lightweight local scheduler and stops it cleanly at shutdown. It polls every 30 seconds using each exchange's configured IANA time zone: wishlist and gift-preparation reminders run at 9 AM the day before their deadlines; event-day reminders run at 9 AM on the exchange date.
+- The scheduler skips completed wishlists, inactive participants, disabled reminder types and disbanded exchanges. On restart it processes missed reminders only through the relevant deadline/event date, and it reads current settings so changed deadlines do not trigger obsolete schedules.
+- `GET/PATCH /notifications/preferences` reads and updates the authenticated account's `wishlist_reminders_enabled`, `gift_deadline_reminders_enabled`, and `event_day_reminders_enabled` booleans. Each defaults to true. Essential invalidation, approval and repair notifications are not affected by these settings.
+- Reminder delivery state and notification insertion share a SQLite write transaction and unique key, so restarts and concurrent scheduler passes cannot duplicate a reminder. Reminder notifications are private, have no shared activity row, and contain no assignment mapping, restriction selection or gift progress.
+- Migration 014 adds the optional group deadline, preferences, delivery records and notification types while preserving prior data. Migration rehearsals and behavior tests use temporary SQLite files in `test_reminders.py`; the live database is not changed by the test suite.
+
+See the exact [preference and notification payloads](API_CONTRACT.md#reminder-preferences) and [frontend adapter requirements](FRONTEND_ALIGNMENT.md#service-operations-and-endpoint-coverage).
 
 ### Test signup, login, and authentication in Swagger
 
@@ -204,7 +232,7 @@ This walkthrough assumes group 1's original roster of **1, 2, 3, and 4**, with *
 2. Call **GET /groups/{group_id}** and confirm `status: "open"` and four people on the roster. Call **GET /groups/{group_id}/restrictions** and confirm `{"pairs":[[1,2]]}`. Before drawing, **GET /groups/{group_id}/assignment** returns **409**.
 3. Call **POST /groups/{group_id}/draw** with `{}`. Expect **200** with `{"group_id":1,"status":"drawn"}`. A second draw returns **409**.
 4. Call **GET /groups/{group_id}/assignment** as participant **1**. Expect **200** with one recipient, whose ID cannot be **2**. Switch Swagger to participant **2**'s token and repeat. Their recipient cannot be **1**. Each response includes that recipient's wishlist, or `null` if they have not saved one.
-5. Switch back to participant **1** to test removal as organiser. To test a **successful repair**, call **POST /groups/{group_id}/dropout** with `{"participant_id":2}`. Expect **200**, `status: "pending_approval"`, and a repair method of `direct` or `backtracking`. Assignment reads remain **409**. Read pending metadata with **GET /groups/{group_id}/draws/pending**, then approve its `draw_version_id` with **POST /groups/{group_id}/draws/{draw_version_id}/approve**. A repeated removal returns `already_withdrawn`. As a participant withdrawing themselves, send `{}` instead.
+5. Switch back to participant **1** to test removal as organiser. To test a **successful fresh rematch**, call **POST /groups/{group_id}/dropout** with `{"participant_id":2}`. Expect **200**, `status: "pending_approval"`, and `repair_method: "fresh"`. Assignment reads remain **409**. Read pending metadata with **GET /groups/{group_id}/draws/pending**, then approve its `draw_version_id` with **POST /groups/{group_id}/draws/{draw_version_id}/approve**. A repeated removal returns `already_withdrawn`. As a participant withdrawing themselves, send `{}` instead.
 6. To test **recovery** from the original four-person draw instead of step 5, remove participant **4** with `{"participant_id":4}`. The remaining three include the forbidden **1–2** pair, which makes a valid draw impossible. Expect **200** with `status: "needs_repair"`, and **409** from assignment reads.
 7. After step 6, call **POST /groups/{group_id}/draw** with `{"recovery_pairs":[]}` as participant **1**. This deliberately clears the original forbidden pair and creates a candidate for the three remaining participants. Expect **200** and `status: "pending_approval"`. Fetch pending metadata and approve the candidate before checking **GET /groups/{group_id}/assignment**.
 

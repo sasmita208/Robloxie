@@ -66,6 +66,25 @@ class MatchingTests(unittest.TestCase):
         self.assert_valid_draw(assignments, participants, forbidden)
         self.assertEqual(sum(assignments[giver] == recipient for giver, recipient in preferred.items()), 2)
 
+    def test_redraw_changes_at_least_one_assignment(self):
+        original = {"A": "B", "B": "C", "C": "A"}
+        redrawn = draw_assignments(
+            list(original),
+            preferred=original,
+            max_preserved=len(original) - 1,
+        )
+        self.assert_valid_draw(redrawn, list(original))
+        self.assertNotEqual(redrawn, original)
+
+    def test_redraw_without_an_alternative_is_impossible(self):
+        original = {"A": "B", "B": "A"}
+        with self.assertRaises(ImpossibleMatchingError):
+            draw_assignments(
+                list(original),
+                preferred=original,
+                max_preserved=len(original) - 1,
+            )
+
     def test_forbidden_redirect_uses_backtracking(self):
         original = {"A": "B", "B": "C", "C": "D", "D": "E", "E": "A"}
         forbidden = [("A", "C")]

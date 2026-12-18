@@ -49,6 +49,7 @@ class GroupSettings(GroupInput):
     exchange_date: CalendarDate | None = None
     time_zone: TimeZone = "UTC"
     wishlist_deadline: CalendarDate | None = None
+    gift_preparation_deadline: CalendarDate | None = None
     restrictions_deadline: CalendarDate | None = None
     draw_deadline: CalendarDate | None = None
 
@@ -60,11 +61,22 @@ def utc_now():
 def validate_deadlines(settings):
     event = settings["exchange_date"]
     draw = settings["draw_deadline"]
-    dates = [settings[key] for key in ("wishlist_deadline", "restrictions_deadline", "draw_deadline")]
+    dates = [
+        settings[key]
+        for key in (
+            "wishlist_deadline",
+            "gift_preparation_deadline",
+            "restrictions_deadline",
+            "draw_deadline",
+        )
+    ]
     if any(deadline and (not event or deadline > event) for deadline in dates):
         raise HTTPException(status_code=422, detail="Deadlines must be on or before the exchange date.")
-    if draw and any(deadline and deadline > draw for deadline in dates[:2]):
-        raise HTTPException(status_code=422, detail="Wishlist and restriction deadlines cannot follow the draw deadline.")
+    if draw and any(deadline and deadline > draw for deadline in dates[:-1]):
+        raise HTTPException(
+            status_code=422,
+            detail="Preference deadlines cannot follow the draw deadline.",
+        )
 
 
 def enforce_deadline(group, field, label):
