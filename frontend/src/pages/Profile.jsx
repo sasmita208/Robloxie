@@ -191,31 +191,34 @@ function ProfileContent({ user, updateProfile, logout }) {
     }
   }
 
-  function submit(event) {
-    event.preventDefault()
-    setError('')
-    setSaved(false)
-    setPhotoRemovedMessage('')
-    if (isUploading) {
-      setError('Wait for your photo to finish loading before saving your profile.')
-      return
-    }
-    if (!isCurrentAccount() || profileDraft.userId !== user.id) {
-      setError('Your signed-in account changed. Please reload before saving your profile.')
-      return
-    }
-    try {
-      updateProfile({
-        name: draft.name.trim(),
-        avatar: draft.avatar,
-        avatarData: draft.avatarData,
-        avatarFallback: draft.avatarFallback,
-      })
-      setSaved(true)
-    } catch (saveError) {
-      setError(saveError.message)
-    }
+  async function submit(event) {
+  event.preventDefault()
+  setError('')
+  setSaved(false)
+  setPhotoRemovedMessage('')
+
+  if (isUploading) {
+    setError('Wait for your photo to finish loading before saving your profile.')
+    return
   }
+
+  if (!isCurrentAccount() || profileDraft.userId !== user.id) {
+    setError('Your signed-in account changed. Please reload before saving your profile.')
+    return
+  }
+
+  try {
+    const updated = await updateProfile({
+      name: draft.name.trim(),
+      avatar: draft.avatar,
+    })
+
+    setProfileDraft(createProfileDraft(updated))
+    setSaved(true)
+  } catch (saveError) {
+    setError(saveError.message)
+  }
+}
 
   return <div className="profile-page">
     <Link className="back-link" to="/dashboard">← Back to your exchanges</Link>
@@ -224,10 +227,23 @@ function ProfileContent({ user, updateProfile, logout }) {
     <form onSubmit={submit} className="profile-layout">
       <section className="profile-card profile-editor">
         <div className="profile-preview">
-          <div className="profile-avatar-wrap"><AvatarArt type={draft.avatar} photo={draft.avatarData} className="profile-avatar-large" />{draft.avatar === 'photo' && <button type="button" className="remove-photo" onClick={removePhoto}>Remove photo</button>}</div>
+          <div className="profile-avatar-wrap"><AvatarArt type={draft.avatar} photo={draft.avatarData} className="profile-avatar-large" />{draft.avatar === 'photo' && <button type="button" className="remove-photo" disabled onClick={removePhoto}>Remove photo</button>}</div>
           <div><span className="eyebrow">YOUR GIFTING IDENTITY</span><h2>{draft.name.trim() || 'Your name'}</h2><p>{user.email}</p></div>
         </div>
-        <label className="field profile-name-field"><span>Display name</span><input value={draft.name} onChange={(event) => { updateDraft({ name: event.target.value }); setSaved(false); setPhotoRemovedMessage('') }} autoComplete="name" minLength={2} maxLength={80} required placeholder="Your name" /></label>
+        <label className="field profile-name-field"><span>Display name</span><input
+  value={draft.name}
+  onChange={(event) => {
+    updateDraft({ name: event.target.value })
+    setSaved(false)
+  }}
+  aria-describedby="profile-read-only-note"
+  autoComplete="name"
+  minLength={2}
+  maxLength={80}
+  required
+  placeholder="Your name"
+/></label>
+        <p id="profile-read-only-note" className="form-hint">Your display name and avatar are saved to your account.</p>
 
         <div className="avatar-picker"><div className="avatar-picker-heading"><div><h3>Choose your holiday avatar</h3><p>Pick one that feels like you.</p></div><span>10 to choose from</span></div>
           <div className="avatar-grid" role="group" aria-label="Choose a holiday avatar">{avatarOptions.map((option) => <button key={option.id} type="button" className={`avatar-option ${draft.avatar === option.id ? 'selected' : ''}`} onClick={() => selectAvatar(option.id)} aria-pressed={draft.avatar === option.id} aria-label={`Choose ${option.label}`}><AvatarArt type={option.id} /><span>{option.label}</span></button>)}</div>
@@ -235,12 +251,12 @@ function ProfileContent({ user, updateProfile, logout }) {
 
         <div className={`upload-card ${draft.avatar === 'photo' ? 'upload-selected' : ''}`}>
           <div className="upload-symbol">↑</div><div className="upload-copy"><b>Use your own picture</b><span>JPEG, PNG or WebP · up to 2 MB</span></div>
-          <input ref={fileInput} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" onChange={handlePhoto} aria-label="Upload a profile picture" />
-          <Button type="button" variant="secondary" className="upload-button" onClick={() => fileInput.current?.click()}>Upload photo</Button>
+          <input ref={fileInput} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" onChange={handlePhoto} aria-label="Upload a profile picture" disabled />
+          <Button type="button" variant="secondary" className="upload-button" disabled onClick={() => fileInput.current?.click()}>Upload photo</Button>
         </div>
         {isUploading && <p role="status">Reading your photo…</p>}
         {error && <Notice>{error}</Notice>}{saved && <Notice tone="success">Your profile has been saved. It will be here next time you sign in.</Notice>}{photoRemovedMessage && <Notice tone="success">{photoRemovedMessage}</Notice>}
-        <div className="profile-save-row"><span>Your display name and avatar appear in your dashboard.</span><Button type="submit" disabled={isUploading}>Save profile <span>↗</span></Button></div>
+        <div className="profile-save-row"><span>Your display name and avatar appear in your dashboard.</span><Button type="submit">Save profile <span>↗</span></Button></div>
       </section>
 
       <aside className="profile-side">

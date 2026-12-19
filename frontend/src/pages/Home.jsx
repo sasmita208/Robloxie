@@ -5,11 +5,12 @@ import { useAuth } from '../context/useAuth.js'
 import './Home.css'
 
 export default function Home() {
-  const { user } = useAuth()
+  const { user, logoutError } = useAuth()
   const exchangePath = user ? '/exchange/create' : '/signup'
   return <div className="home-page">
     <header className="home-nav"><Brand /><div className="nav-actions">{user ? <Link className="text-link" to="/dashboard">Go to dashboard →</Link> : <><Link className="text-link" to="/login">Log in</Link><Link className="button button-primary button-small" to="/signup">Create account</Link></>}</div></header>
     <main>
+      {logoutError && <p className="notice" role="status">{logoutError}</p>}
       <section className="hero-layout" aria-labelledby="home-heading">
         <div className="hero-copy"><span className="eyebrow"><span className="eyebrow-dot"/> THE JOY OF GIVING, MADE SIMPLE</span><h1 id="home-heading">Merry<br/><em>Christmas!</em></h1><p className="hero-lede">Bring your favourite people together. We’ll take care of the names, the wishlists, and all the lovely little details.</p><div className="hero-buttons"><Link to={user ? '/dashboard' : '/signup'} className="button button-primary">{user ? 'Open your dashboard' : 'Create your exchange'} <span>↗</span></Link><Link to={user ? '/exchange/create' : '/login'} className="button button-secondary">{user ? 'Start an exchange' : 'Log in'}</Link></div><p className="demo-note"><span>✳</span> A little holiday magic, without the group-chat chaos.</p></div>
         <div className="hero-art" role="img" aria-label="Burgundy and evergreen gifts wrapped with gold ribbons"><div className="art-sun"/><div className="art-spark spark-one" aria-hidden="true">✦</div><div className="art-spark spark-two" aria-hidden="true">✳</div><div className="art-caption" aria-hidden="true">GOOD THINGS<br/>COME WRAPPED</div><HolidayGiftIllustration/><div className="art-ground"/></div>

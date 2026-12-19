@@ -1,165 +1,147 @@
-import { readStorage, writeStorage } from './storage.js'
+import { apiClient } from './api.js'
 
-const ACCOUNT_KEY = 'accounts'
-const SESSION_KEY = 'session'
-const PASSWORD_ITERATIONS = 120_000
-const MAX_PROFILE_IMAGE_DATA_LENGTH = 2_800_000
-const AVATAR_IDS = ['tree', 'reindeer', 'snowman', 'santa', 'mrs-claus', 'teddy', 'penguin', 'fox', 'gift', 'snowflake']
+const TOKEN_KEY = 'robloxie.accessToken'
+const profiles = new Map()
+let currentProfile = null
+let unauthenticatedRequests = 0
 
-function accounts() {
-  return readStorage(ACCOUNT_KEY, [])
+function storedToken() {
+  return window.sessionStorage.getItem(TOKEN_KEY)
 }
 
-function profileFor(account) {
-  return {
-    id: account.id,
-    name: account.name,
-    email: account.email,
-    avatar: account.avatar || 'tree',
-    avatarData: account.avatarData || '',
-    avatarFallback: account.avatarFallback || 'tree',
+function cacheProfile(data) {
+  if (!data || typeof data.id !== 'string' || typeof data.name !== 'string' || typeof data.email !== 'string') {
+    throw new Error('The API returned an invalid user profile.')
+  }
+
+  const avatarFallback = data.avatar_fallback || 'tree'
+  const profile = {
+    id: data.id,
+    name: data.name,
+    email: data.email,
+    avatar: data.avatar === 'photo' ? avatarFallback : data.avatar || avatarFallback,
+    avatarData: '',
+    avatarFallback,
+  }
+  currentProfile = profile
+  profiles.set(profile.id, profile)
+  return profile
+}
+
+function clearCurrentProfile() {
+  currentProfile = null
+  profiles.clear()
+}
+
+function clearAuthentication(error) {
+  if (unauthenticatedRequests > 0) return
+  window.sessionStorage.removeItem(TOKEN_KEY)
+  clearCurrentProfile()
+  const event = new Event('robloxie:auth-unauthorized')
+  event.detail = error?.message || ''
+  window.dispatchEvent(event)
+}
+
+apiClient.setTokenProvider(storedToken)
+apiClient.setUnauthorizedHandler(clearAuthentication)
+
+async function requestAsGuest(request) {
+  unauthenticatedRequests += 1
+  try {
+    return await request()
+  } finally {
+    unauthenticatedRequests -= 1
   }
 }
 
 export function getSession() {
-  const session = readStorage(SESSION_KEY, null)
-  if (!session) return null
-  const account = accounts().find((savedAccount) => savedAccount.id === session.id)
-  return account ? profileFor(account) : session
+  return currentProfile
 }
 
 export function getProfileById(userId) {
-  const account = accounts().find((savedAccount) => savedAccount.id === userId)
-  return account ? profileFor(account) : null
+  return profiles.get(userId) || null
 }
 
-async function passwordVerifier(password, salt) {
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(password),
-    'PBKDF2',
-    false,
-    ['deriveBits'],
-  )
-  const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: PASSWORD_ITERATIONS },
-    key,
-    256,
-  )
-  return Array.from(new Uint8Array(bits), (byte) => byte.toString(16).padStart(2, '0')).join('')
-}
-
-function newSalt() {
-  return crypto.getRandomValues(new Uint8Array(16))
-}
-
-function encodeSalt(salt) {
-  return Array.from(salt, (byte) => byte.toString(16).padStart(2, '0')).join('')
-}
-
-function decodeSalt(value) {
-  return new Uint8Array(value.match(/.{2}/g).map((byte) => Number.parseInt(byte, 16)))
-}
-
-function sameVerifier(left, right) {
-  if (left.length !== right.length) return false
-  let difference = 0
-  for (let index = 0; index < left.length; index += 1) {
-    difference |= left.charCodeAt(index) ^ right.charCodeAt(index)
+export function setSessionForTesting(profile) {
+  if (typeof window !== 'undefined' && 'sessionStorage' in window) {
+    throw new Error('Test session profiles are available only outside a browser.')
   }
-  return difference === 0
+  profiles.clear()
+  currentProfile = profile
+  if (profile?.id) profiles.set(profile.id, profile)
+}
+
+export async function restoreSession() {
+  if (!storedToken()) {
+    clearCurrentProfile()
+    return null
+  }
+
+  return cacheProfile(await apiClient.get('/me'))
 }
 
 export async function register({ name, email, password }) {
-  const cleanEmail = email.trim().toLowerCase()
-  const cleanName = name.trim()
-  if (!cleanName) throw new Error('Enter your full name to continue.')
-  if (!cleanEmail) throw new Error('Enter your email address to continue.')
-  if (!password) throw new Error('Enter a password to continue.')
-  if (password.length < 8) throw new Error('Choose a password with at least 8 characters.')
+  const cleanName = typeof name === 'string' ? name.trim() : ''
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : ''
+  const cleanPassword = typeof password === 'string' ? password : ''
+  const nameLength = Array.from(cleanName).length
+  const passwordLength = Array.from(cleanPassword).length
 
-  const users = accounts()
-  const existingUserIndex = users.findIndex((user) => user.email === cleanEmail)
-  const existingUser = users[existingUserIndex]
-  if (existingUser?.passwordSalt && existingUser?.passwordHash) {
-    throw new Error('An account with this email already exists. Try logging in instead.')
+  if (nameLength < 2 || nameLength > 80) {
+    throw new Error('Your name must be between 2 and 80 characters.')
   }
-  const salt = newSalt()
-  const account = {
-    id: existingUser?.id || crypto.randomUUID(),
-    name: cleanName,
-    email: cleanEmail,
-    avatar: 'tree',
-    avatarData: '',
-    avatarFallback: 'tree',
-    passwordSalt: encodeSalt(salt),
-    passwordHash: await passwordVerifier(password, salt),
+  if (!cleanEmail) throw new Error('Enter your email address to continue.')
+  if (passwordLength < 12 || passwordLength > 128) {
+    throw new Error('Choose a password between 12 and 128 characters.')
   }
-  if (existingUserIndex >= 0) users[existingUserIndex] = account
-  else users.push(account)
-  writeStorage(ACCOUNT_KEY, users)
-  const user = profileFor(account)
-  writeStorage(SESSION_KEY, { id: user.id })
-  return user
+
+  await requestAsGuest(() => apiClient.post('/signup', { name: cleanName, email: cleanEmail, password: cleanPassword }, { token: null }))
+  return login({ email: cleanEmail, password: cleanPassword })
 }
 
 export async function login({ email, password }) {
-  const cleanEmail = email.trim().toLowerCase()
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : ''
+  const cleanPassword = typeof password === 'string' ? password : ''
   if (!cleanEmail) throw new Error('Enter your email address to continue.')
-  if (!password) throw new Error('Enter your password to continue.')
+  if (!cleanPassword) throw new Error('Enter your password to continue.')
 
-  const account = accounts().find((savedAccount) => savedAccount.email === cleanEmail)
-  if (!account) throw new Error('No demo account found for this email. Create an account first.')
-
-  if (!account.passwordSalt || !account.passwordHash) {
-    throw new Error('This demo account predates password verification. Create it again from signup to set a password.')
-  }
-  const verifier = await passwordVerifier(password, decodeSalt(account.passwordSalt))
-  if (!sameVerifier(verifier, account.passwordHash)) {
-    throw new Error('Incorrect password. Check it and try again.')
+  const session = await requestAsGuest(() => apiClient.post('/login', { email: cleanEmail, password: cleanPassword }, { token: null }))
+  if (typeof session?.access_token !== 'string' || !session.access_token) {
+    throw new Error('The API returned an invalid sign-in response.')
   }
 
-  const user = profileFor(account)
-  writeStorage(SESSION_KEY, { id: user.id })
-  return user
+  window.sessionStorage.setItem(TOKEN_KEY, session.access_token)
+  try {
+    return cacheProfile(await apiClient.get('/me'))
+  } catch (error) {
+    window.sessionStorage.removeItem(TOKEN_KEY)
+    clearCurrentProfile()
+    throw error
+  }
 }
 
-export function updateProfile(userId, { name, avatar, avatarData = '', avatarFallback }) {
-  const users = accounts()
-  const index = users.findIndex((account) => account.id === userId)
-  if (index < 0) throw new Error('We could not find your demo account. Please log in again.')
+export async function logout() {
+  const token = storedToken()
+  window.sessionStorage.removeItem(TOKEN_KEY)
+  clearCurrentProfile()
+  if (token) await apiClient.post('/logout', undefined, { token })
+}
 
-  const cleanName = name === undefined ? users[index].name : name.trim()
-  if (cleanName.length < 2 || cleanName.length > 80) {
-    throw new Error('Your display name must be between 2 and 80 characters.')
-  }
-  if (!AVATAR_IDS.includes(avatar) && avatar !== 'photo') {
-    throw new Error('Choose one of the available holiday avatars.')
-  }
-  const fallback = avatar === 'photo' ? avatarFallback : avatar
-  if (!AVATAR_IDS.includes(fallback)) throw new Error('Choose a Christmas avatar to restore if you remove your photo.')
-  if (avatar === 'photo' && !/^data:image\/(?:png|jpeg|webp);base64,/.test(avatarData)) {
-    throw new Error('Choose a valid PNG, JPEG or WebP profile photo.')
-  }
-  if (avatar === 'photo' && avatarData.length > MAX_PROFILE_IMAGE_DATA_LENGTH) {
-    throw new Error('Choose an image smaller than 2 MB.')
+export async function updateProfile({ name, avatar }) {
+  const cleanName = typeof name === 'string' ? name.trim() : ''
+
+  if (Array.from(cleanName).length < 2 || Array.from(cleanName).length > 80) {
+    throw new Error('Your name must be between 2 and 80 characters.')
   }
 
-  const updatedAccount = {
-    ...users[index],
+  if (typeof avatar !== 'string' || !avatar) {
+    throw new Error('Please choose a valid avatar.')
+  }
+
+  const updatedProfile = await apiClient.patch('/me', {
     name: cleanName,
     avatar,
-    avatarData: avatar === 'photo' ? avatarData : '',
-    avatarFallback: fallback,
-  }
-  users[index] = updatedAccount
-  writeStorage(ACCOUNT_KEY, users)
+  })
 
-  const user = profileFor(updatedAccount)
-  if (getSession()?.id === userId) writeStorage(SESSION_KEY, { id: user.id })
-  return user
-}
-
-export function logout() {
-  window.localStorage.removeItem('robloxie.' + SESSION_KEY)
+  return cacheProfile(updatedProfile)
 }

@@ -6,7 +6,8 @@ import { Brand, Button } from './UI.jsx'
 import { AvatarArt } from './Avatar.jsx'
 
 export function ProtectedRoute() {
-  const { user, logoutPending } = useAuth()
+  const { user, authLoading, logoutPending } = useAuth()
+  if (authLoading) return <main className="auth-loading" role="status">Restoring your session…</main>
   if (!user) return <Navigate to={logoutPending ? '/' : '/login'} replace state={null} />
   return <Outlet />
 }

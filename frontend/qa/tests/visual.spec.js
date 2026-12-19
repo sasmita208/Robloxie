@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures.js'
+import { mockedCurrentUser, test, expect } from '../fixtures.js'
 import { addWishlistItem, createExchange, freshAccount, joinExchange, login, logout, signup } from '../helpers.js'
 
 const viewports = [
@@ -94,8 +94,8 @@ test.describe('Responsive visual smoke checks', () => {
       await capturePage(page, testInfo, `${viewport.label}-participant-drawn-exchange`)
       await assertResponsiveLayout(page)
       const exchangeId = new URL(exchangeUrl).pathname.split('/').pop()
-      await page.evaluate(({ exchangeId }) => {
-        const userId = JSON.parse(localStorage.getItem('robloxie.session')).id
+      const participantProfile = await mockedCurrentUser(page)
+      await page.evaluate(({ exchangeId, userId }) => {
         const notifications = JSON.parse(localStorage.getItem('robloxie.notifications') || '[]')
         notifications.push({
           id: 'responsive-audit-notification',
@@ -110,7 +110,7 @@ test.describe('Responsive visual smoke checks', () => {
         })
         localStorage.setItem('robloxie.notifications', JSON.stringify(notifications))
         window.dispatchEvent(new Event('robloxie:notifications-updated'))
-      }, { exchangeId })
+      }, { exchangeId, userId: participantProfile.id })
       await page.goto('/notifications')
       await expect(page.locator('.notification-card').first()).toBeVisible()
       await capturePage(page, testInfo, `${viewport.label}-notifications-populated`)

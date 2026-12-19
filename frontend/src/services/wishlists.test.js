@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
-import { login, logout, register } from './auth.js'
 import { createExchange, disbandExchange, joinExchange, leaveExchange } from './exchanges.js'
 import { createWishlistItem, deleteWishlistItem, getWishlist, listWishlistsForExchange, setWishlistCompletion, updateWishlistItem } from './wishlists.js'
 import { toggleExpandedParticipant } from '../utils/wishlistExpansion.js'
@@ -319,8 +318,8 @@ describe('wishlist service', () => {
     assert.equal(getWishlist(exchange.id, friend.id, organizer.id).items[0].name, 'Friend gift idea')
   })
 
-  it('never restores a wishlist in another exchange and preserves an active wishlist across logout/login', async () => {
-    const account = await register({ name: 'Sam Member', email: 'sam-wishlist@example.test', password: 'sam-password-1' })
+  it('keeps wishlist data tied to the same account and exchange', () => {
+    const account = { id: 'sam-account', name: 'Sam Member', email: 'sam-wishlist@example.test' }
     const firstExchange = makeExchange(organizer, 'First exchange')
     const secondExchange = makeExchange(organizer, 'Second exchange')
     joinExchange(firstExchange.inviteCode, account)
@@ -330,10 +329,7 @@ describe('wishlist service', () => {
 
     assert.deepEqual(getWishlist(secondExchange.id, account.id, account.id).items, [])
     createWishlistItem(secondExchange.id, account.id, { ...scarf, name: 'Active exchange item' })
-    logout()
-    const signedIn = await login({ email: account.email, password: 'sam-password-1' })
-
-    assert.equal(getWishlist(secondExchange.id, signedIn.id, signedIn.id).items[0].name, 'Active exchange item')
+    assert.equal(getWishlist(secondExchange.id, account.id, account.id).items[0].name, 'Active exchange item')
     assert.equal(JSON.parse(data.get('robloxie.wishlists')).some((wishlist) => wishlist.userId === account.id && wishlist.exchangeId === firstExchange.id), false)
   })
 

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
+import { setSessionForTesting } from './auth.js'
 import { getGiftProgressSummary, getOwnGiftProgress, GIFT_PROGRESS_STATUSES, GIFT_PROGRESS_UPDATED_EVENT, updateOwnGiftProgress } from './giftProgress.js'
 
 const data = new Map()
@@ -26,7 +27,7 @@ beforeEach(() => {
 })
 
 function setUser(userId) {
-  data.set('robloxie.session', JSON.stringify({ id: userId }))
+  setSessionForTesting({ id: userId })
 }
 
 function makeExchange({

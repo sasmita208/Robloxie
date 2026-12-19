@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
-import { getSession, login, logout, register } from './auth.js'
+import { setSessionForTesting } from './auth.js'
 import { approveRecoveryDraw, createExchange, disbandExchange, discardRecoveryCandidate, getExchange, getExchangeForMember, getOwnAssignment, getRecoveryReview, joinExchange, leaveExchange, listForUser, prepareRecoveryDraw, redrawExchange, runDraw, transferOwnership } from './exchanges.js'
 import { inviteCodeFromSearch, createInvitationLink, protectedReturnTo } from '../utils/invitationLinks.js'
 import { createRestriction, finalizeRestrictions } from './restrictions.js'
@@ -16,7 +16,10 @@ globalThis.window = {
   },
 }
 
-beforeEach(() => data.clear())
+beforeEach(() => {
+  data.clear()
+  setSessionForTesting(null)
+})
 
 const organizer = { id: 'organizer-1', name: 'Robin Organizer', email: 'robin@example.test' }
 const member = { id: 'member-1', name: 'Piper Participant', email: 'piper@example.test' }
@@ -73,31 +76,25 @@ describe('exchange invitations, membership and draws', () => {
     assert.ok(updated.activity.at(-1).createdAt)
   })
 
-  it('keeps a departed member out after login while preserving the owner’s exchange access', async () => {
-    const owner = await register({ name: 'Alice', email: 'alice@example.test', password: 'alice-password-1' })
+  it('keeps a departed account out while preserving the owner’s exchange access', () => {
+    const owner = { id: 'alice-account', name: 'Alice', email: 'alice@example.test' }
     const exchange = makeExchange(owner)
-    logout()
 
-    const participant = await register({ name: 'Bob', email: 'bob@example.test', password: 'bob-password-1' })
+    const participant = { id: 'bob-account', name: 'Bob', email: 'bob@example.test' }
     joinExchange(exchange.inviteCode, participant)
     const afterLeave = leaveExchange(exchange.id, participant)
     assert.deepEqual(afterLeave.participants.map((person) => person.id), [owner.id])
-    logout()
 
-    const participantAgain = await login({ email: participant.email, password: 'bob-password-1' })
-    assert.equal(getSession().id, participant.id)
-    assert.deepEqual(listForUser(participantAgain.id), [])
+    assert.deepEqual(listForUser(participant.id), [])
     assert.equal(getExchange(exchange.id).id, exchange.id)
-    assert.equal(getExchangeForMember(exchange.id, participantAgain.id), null)
+    assert.equal(getExchangeForMember(exchange.id, participant.id), null)
     assert.equal(getExchange(exchange.id).activity.at(-1).type, 'member-left')
 
-    logout()
-    const ownerAgain = await login({ email: owner.email, password: 'alice-password-1' })
-    const ownerView = getExchangeForMember(exchange.id, ownerAgain.id)
+    const ownerView = getExchangeForMember(exchange.id, owner.id)
     assert.ok(ownerView)
-    assert.equal(ownerView.organizerId, ownerAgain.id)
-    assert.deepEqual(ownerView.participants.map((person) => person.id), [ownerAgain.id])
-    assert.deepEqual(listForUser(ownerAgain.id).map((item) => item.id), [exchange.id])
+    assert.equal(ownerView.organizerId, owner.id)
+    assert.deepEqual(ownerView.participants.map((person) => person.id), [owner.id])
+    assert.deepEqual(listForUser(owner.id).map((item) => item.id), [exchange.id])
   })
 
   it('prevents the organiser from leaving or deleting an exchange', () => {
@@ -235,7 +232,7 @@ describe('exchange invitations, membership and draws', () => {
     assert.throws(() => runDraw(exchange.id, organizer), /private recovery candidate/)
     assert.throws(() => prepareRecoveryDraw(exchange.id, friend), /Only the organiser/)
     for (const participant of afterLeave.participants) {
-      data.set('robloxie.session', JSON.stringify({ id: participant.id }))
+      setSessionForTesting(participant)
       assert.equal(getNotifications().some((notice) => notice.type === 'redraw-required'), true)
     }
 
@@ -251,11 +248,11 @@ describe('exchange invitations, membership and draws', () => {
     assert.equal(storedAssignments(exchange.id), null)
     assert.equal(storedExchange(exchange.id).pendingRecoveryCandidate.assignments.length, 3)
     assert.equal(getRecoveryReview(exchange.id, organizer.id).matchingValid, true)
-    data.set('robloxie.session', JSON.stringify({ id: organizer.id }))
+    setSessionForTesting(organizer)
     assert.equal(getOwnAssignment(exchange.id).status, 'redraw-required')
-    data.set('robloxie.session', JSON.stringify({ id: friend.id }))
+    setSessionForTesting(friend)
     assert.equal(getOwnAssignment(exchange.id).status, 'redraw-required')
-    data.set('robloxie.session', JSON.stringify({ id: organizer.id }))
+    setSessionForTesting(organizer)
 
     const redrawn = approveRecoveryDraw(exchange.id, organizer)
     const replacementAssignments = storedAssignments(exchange.id)
@@ -270,7 +267,7 @@ describe('exchange invitations, membership and draws', () => {
     assert.equal(redrawn.drawHistory.at(-1).reason, 'departure-recovery')
     assert.equal(JSON.stringify(redrawn.drawHistory).includes('giverId'), false)
     for (const participant of redrawn.participants) {
-      data.set('robloxie.session', JSON.stringify({ id: participant.id }))
+      setSessionForTesting(participant)
       assert.equal(getOwnAssignment(exchange.id).status, 'ready')
       assert.equal(getNotifications().some((notice) => notice.type === 'new-assignments-released'), true)
     }
@@ -284,7 +281,7 @@ describe('exchange invitations, membership and draws', () => {
     const drawn = runDraw(exchange.id, organizer)
     const mapping = storedAssignments(exchange.id)
 
-    data.set('robloxie.session', JSON.stringify({ id: organizer.id }))
+    setSessionForTesting(organizer)
     const organizerAssignment = getOwnAssignment(exchange.id)
     const expectedOrganizerPair = mapping.find((pair) => pair.giverId === organizer.id)
     assert.equal(organizerAssignment.status, 'ready')
@@ -297,7 +294,7 @@ describe('exchange invitations, membership and draws', () => {
     assert.equal(listForUser(organizer.id).every((item) => item.assignments === null), true)
     assert.equal(JSON.stringify(getExchangeForMember(exchange.id, organizer.id)).includes('giverId'), false)
 
-    data.set('robloxie.session', JSON.stringify({ id: member.id }))
+    setSessionForTesting(member)
     const memberAssignment = getOwnAssignment(exchange.id)
     const expectedMemberPair = mapping.find((pair) => pair.giverId === member.id)
     assert.equal(memberAssignment.status, 'ready')
@@ -309,7 +306,7 @@ describe('exchange invitations, membership and draws', () => {
   it('handles pre-draw, invalidated, non-member, missing-assignment and logged-out states', () => {
     const exchange = makeExchange()
     joinExchange(exchange.inviteCode, member)
-    data.set('robloxie.session', JSON.stringify({ id: organizer.id }))
+    setSessionForTesting(organizer)
     assert.equal(getOwnAssignment(exchange.id).status, 'not-drawn')
 
     joinExchange(exchange.inviteCode, friend)
@@ -326,13 +323,13 @@ describe('exchange invitations, membership and draws', () => {
     leaveExchange(exchange.id, member)
     assert.equal(getOwnAssignment(exchange.id).status, 'redraw-required')
 
-    data.set('robloxie.session', JSON.stringify({ id: friend.id }))
+    setSessionForTesting(friend)
     assert.equal(getOwnAssignment(exchange.id).status, 'redraw-required')
-    data.set('robloxie.session', JSON.stringify({ id: 'not-a-member' }))
+    setSessionForTesting({ id: 'not-a-member' })
     assert.equal(getOwnAssignment(exchange.id).status, 'not-a-member')
-    data.delete('robloxie.session')
+    setSessionForTesting(null)
     assert.equal(getOwnAssignment(exchange.id).status, 'unauthenticated')
-    data.set('robloxie.session', JSON.stringify({ id: organizer.id }))
+    setSessionForTesting(organizer)
     assert.equal(getOwnAssignment('missing-exchange').status, 'exchange-not-found')
   })
 
@@ -373,7 +370,7 @@ describe('exchange invitations, membership and draws', () => {
     assert.equal(JSON.stringify(getExchange(exchange.id)).includes('giverId'), false)
 
     for (const participant of updated.participants) {
-      data.set('robloxie.session', JSON.stringify({ id: participant.id }))
+      setSessionForTesting(participant)
       assert.equal(getNotifications().length, 1)
       assert.equal(getNotifications()[0].type, 'new-assignments-released')
       assert.equal(getNotifications()[0].href, `/exchange/${exchange.id}#draw`)
@@ -383,7 +380,7 @@ describe('exchange invitations, membership and draws', () => {
       assert.equal(ownAssignment.status, 'ready')
       assert.ok(replacement.some((assignment) => assignment.giverId === participant.id && assignment.recipientId === ownAssignment.recipient.id))
     }
-    data.set('robloxie.session', JSON.stringify({ id: 'unrelated-user' }))
+    setSessionForTesting({ id: 'unrelated-user' })
     assert.deepEqual(getNotifications(), [])
   })
 
@@ -407,7 +404,7 @@ describe('exchange invitations, membership and draws', () => {
     assert.throws(() => redrawExchange(exchange.id, organizer), /No different valid draw/)
     assert.deepEqual(storedAssignments(exchange.id), oldAssignments)
     assert.equal(getExchange(exchange.id).drawVersion, oldVersion)
-    data.set('robloxie.session', JSON.stringify({ id: organizer.id }))
+    setSessionForTesting(organizer)
     assert.deepEqual(getNotifications(), [])
   })
 

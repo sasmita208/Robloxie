@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
+import { setSessionForTesting } from './auth.js'
 import { saveNotificationPreferences } from './notifications.js'
 import { getReminders } from './reminders.js'
 
@@ -15,7 +16,7 @@ globalThis.window = {
 
 beforeEach(() => {
   data.clear()
-  data.set('robloxie.session', JSON.stringify({ id: 'user-a' }))
+  setSessionForTesting({ id: 'user-a' })
   data.set('robloxie.exchanges', JSON.stringify([]))
 })
 

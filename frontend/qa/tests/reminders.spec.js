@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures.js'
+import { mockedCurrentUser, test, expect } from '../fixtures.js'
 import { freshAccount, signup } from '../helpers.js'
 
 test.describe('Scheduled reminders', () => {
@@ -12,8 +12,8 @@ test.describe('Scheduled reminders', () => {
 
   test('sorts dated reminders, respects preferences and links to the exchange', async ({ page }) => {
     await signup(page, freshAccount('QA Reminders User'))
-    await page.evaluate(() => {
-      const session = JSON.parse(localStorage.getItem('robloxie.session'))
+    const user = await mockedCurrentUser(page)
+    await page.evaluate((user) => {
       const formatDate = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
       const dateInDays = (days) => {
         const date = new Date()
@@ -21,7 +21,7 @@ test.describe('Scheduled reminders', () => {
         date.setDate(date.getDate() + days)
         return formatDate(date)
       }
-      const participant = { id: session.id, name: session.name, email: session.email }
+      const participant = { id: user.id, name: user.name, email: user.email }
       const exchange = (id, name, date, wishlistDeadline, drawStatus = 'not-drawn', drawHistory = []) => ({
         id,
         name,
@@ -30,7 +30,7 @@ test.describe('Scheduled reminders', () => {
         currency: 'USD',
         date,
         wishlistDeadline,
-        organizerId: session.id,
+        organizerId: user.id,
         inviteCode: id.toUpperCase(),
         participants: [participant],
         status: 'active',
@@ -51,7 +51,7 @@ test.describe('Scheduled reminders', () => {
         ]),
         exchange('reminder-far', 'Snowy Friends Exchange', dateInDays(28), dateInDays(9)),
       ]))
-    })
+    }, user)
     await page.getByRole('link', { name: 'Reminders' }).click()
 
     const cards = page.locator('.reminder-card')

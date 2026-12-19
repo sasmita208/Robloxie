@@ -54,11 +54,8 @@ test.describe('General organiser redraw', () => {
       const exchange = exchanges.find((record) => record.id === exchangeId)
       exchange.assignments = assignments
       localStorage.setItem('robloxie.exchanges', JSON.stringify(exchanges))
-      window.dispatchEvent(new StorageEvent('storage', {
-        key: 'robloxie.exchanges',
-        newValue: JSON.stringify(exchanges),
-      }))
     }, { exchangeId: exchangeUrl.split('/').pop(), assignments: firstDraw.assignments })
+    await page.reload()
     const sameRecipientRedraw = await page.evaluate((exchangeId) => JSON.parse(localStorage.getItem('robloxie.exchanges')).find((record) => record.id === exchangeId), exchangeUrl.split('/').pop())
     expect(sameRecipientRedraw.drawVersion).toBe(firstDraw.drawVersion + 1)
     expect(sameRecipientRedraw.assignments).toEqual(firstDraw.assignments)

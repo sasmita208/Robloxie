@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
+import { setSessionForTesting } from './auth.js'
 import { approveRecoveryDraw, createExchange, discardRecoveryCandidate, getExchange, getOwnAssignment, getRecoveryReview, joinExchange, leaveExchange, prepareRecoveryDraw, redrawExchange, runDraw } from './exchanges.js'
 import { getNotifications } from './notifications.js'
 import { createRestriction, finalizeRestrictions } from './restrictions.js'
@@ -14,7 +15,10 @@ globalThis.window = {
   },
 }
 
-beforeEach(() => storage.clear())
+beforeEach(() => {
+  storage.clear()
+  setSessionForTesting(null)
+})
 
 const owner = { id: 'owner', name: 'Owner', email: 'owner@example.test' }
 const leaver = { id: 'leaver', name: 'Leaver', email: 'leaver@example.test' }
@@ -34,7 +38,8 @@ function savedExchange(exchangeId) {
 }
 
 function signIn(userId) {
-  storage.set('robloxie.session', JSON.stringify({ id: userId }))
+  const knownUser = [owner, leaver, memberA, memberB].find((user) => user.id === userId)
+  setSessionForTesting(knownUser || { id: userId })
 }
 
 describe('dropout recovery draw approval', () => {

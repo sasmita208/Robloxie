@@ -6,32 +6,69 @@ import { AuthContext } from './authContextValue.js'
 export function AuthProvider({ children }) {
   const location = useLocation()
   const navigate = useNavigate()
-  const [user, setUser] = useState(() => auth.getSession())
+  const [user, setUser] = useState(null)
+  const [authLoading, setAuthLoading] = useState(true)
+  const [authError, setAuthError] = useState('')
+  const [logoutError, setLogoutError] = useState('')
   const [logoutRedirectKey, setLogoutRedirectKey] = useState(null)
 
   useEffect(() => {
-    function syncFromStorage(event) {
-      if (event.key === 'robloxie.accounts' || event.key === 'robloxie.session' || event.key === 'robloxie.exchanges' || event.key === null) {
-        setLogoutRedirectKey(null)
-        setUser(auth.getSession())
+    let active = true
+    function handleUnauthorized(event) {
+      setLogoutRedirectKey(null)
+      setUser(null)
+      setAuthError(event.detail)
+      setAuthLoading(false)
+    }
+
+    window.addEventListener('robloxie:auth-unauthorized', handleUnauthorized)
+    async function restore() {
+      try {
+        const restoredUser = await auth.restoreSession()
+        if (active) setUser(restoredUser)
+      } catch (error) {
+        if (active) {
+          setUser(null)
+          setAuthError(error.message)
+        }
+      } finally {
+        if (active) setAuthLoading(false)
       }
     }
-    window.addEventListener('storage', syncFromStorage)
-    return () => window.removeEventListener('storage', syncFromStorage)
+
+    void restore()
+    return () => {
+      active = false
+      window.removeEventListener('robloxie:auth-unauthorized', handleUnauthorized)
+    }
   }, [])
+
+  const logout = () => {
+    setLogoutError('')
+    const request = auth.logout()
+    setLogoutRedirectKey(location.key)
+    setUser(null)
+    navigate('/', { replace: true, state: null })
+    return request.catch((error) => {
+      setLogoutError(error.message)
+    })
+  }
 
   const value = {
     user,
+    authLoading,
+    authError,
+    logoutError,
     logoutPending: logoutRedirectKey === location.key,
-    signup: async (details) => { const next = await auth.register(details); setLogoutRedirectKey(null); setUser(next); return next },
-    login: async (details) => { const next = await auth.login(details); setLogoutRedirectKey(null); setUser(next); return next },
-    updateProfile: (details) => { const next = auth.updateProfile(user?.id, details); setUser(next); return next },
-    logout: () => {
-      auth.logout()
-      setLogoutRedirectKey(location.key)
-      setUser(null)
-      navigate('/', { replace: true, state: null })
-    },
+    clearAuthError: () => setAuthError(''),
+    signup: async (details) => { const next = await auth.register(details); setLogoutRedirectKey(null); setAuthError(''); setUser(next); return next },
+    login: async (details) => { const next = await auth.login(details); setLogoutRedirectKey(null); setAuthError(''); setUser(next); return next },
+    updateProfile: async (changes) => {
+  const next = await auth.updateProfile(changes)
+  setUser(next)
+  return next
+},
+    logout,
   }
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }

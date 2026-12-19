@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures.js'
+import { mockedCurrentUser, test, expect } from '../fixtures.js'
 import { createExchange, freshAccount, joinExchange, login, logout, signup } from '../helpers.js'
 
 test.describe('Notifications centre', () => {
@@ -74,12 +74,12 @@ test.describe('Notifications centre', () => {
     await expect(page).toHaveURL(new RegExp(`/exchange/${exchangeUrl.split('/').pop()}#draw$`))
 
     await page.goto('/notifications')
-    await page.evaluate(() => {
-      const session = JSON.parse(localStorage.getItem('robloxie.session'))
+    const ownerProfile = await mockedCurrentUser(page)
+    await page.evaluate((userId) => {
       const notifications = JSON.parse(localStorage.getItem('robloxie.notifications'))
       notifications.push({
         id: 'stale-exchange-notification',
-        userId: session.id,
+        userId,
         exchangeId: 'exchange-no-longer-accessible',
         title: 'A past exchange update',
         message: 'This exchange update is no longer available.',
@@ -87,7 +87,7 @@ test.describe('Notifications centre', () => {
         read: false,
       })
       localStorage.setItem('robloxie.notifications', JSON.stringify(notifications))
-    })
+    }, ownerProfile.id)
     await page.goto('/notifications')
     await expect(page.getByRole('link', { name: 'Notifications, 1 unread' })).toBeVisible()
     await page.getByRole('button', { name: 'Open notification: A past exchange update' }).click()

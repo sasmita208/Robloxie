@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
+import { setSessionForTesting } from './auth.js'
 import {
   addDrawNotifications,
   getNotifications,
@@ -22,7 +23,7 @@ globalThis.window = {
 
 beforeEach(() => {
   data.clear()
-  data.set('robloxie.session', JSON.stringify({ id: 'user-a' }))
+  setSessionForTesting({ id: 'user-a' })
 })
 
 function seedNotifications(notifications) {
@@ -30,7 +31,7 @@ function seedNotifications(notifications) {
 }
 
 function setCurrentUser(userId) {
-  data.set('robloxie.session', JSON.stringify({ id: userId }))
+  setSessionForTesting({ id: userId })
 }
 
 describe('notifications', () => {
@@ -133,7 +134,7 @@ describe('notifications', () => {
 
   it('retains preferences after signing out and signing back in', () => {
     const saved = saveNotificationPreferences({ giftReminders: false, eventDayReminders: false })
-    data.delete('robloxie.session')
+    setSessionForTesting(null)
     assert.equal(getNotificationPreferences().giftReminders, true)
     setCurrentUser('user-a')
 
