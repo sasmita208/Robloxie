@@ -18,6 +18,7 @@ NotificationType = Literal[
     "repair_required",
     "draw_active",
     "draw_invalidated",
+    "exchange_disbanded",
     "restriction_request_received",
     "restriction_request_approved",
     "restriction_request_rejected",

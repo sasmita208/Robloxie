@@ -27,6 +27,7 @@ from backend.groups import (
     ensure_exchange_open,
     member_group,
     organiser_group,
+    require_active_assignment,
     replace_restrictions,
     restrictions_finalised,
 )
@@ -780,28 +781,7 @@ def get_assignment(group_id: GroupID, request: Request, user: CurrentUser):
     with connect_database(request.app.state.database_path) as connection:
         # Read membership, draw state and the recipient from the same database snapshot.
         connection.execute("BEGIN")
-        group = member_group(connection, user.id, group_id)
-        status = exchange_status(group)
-        if status == "pending_approval":
-            raise HTTPException(status_code=409, detail="Assignments are unavailable until the draw is approved.")
-        if status == "needs_repair":
-            raise HTTPException(status_code=409, detail="Assignments are unavailable until the draw is repaired.")
-        if status != "drawn":
-            raise HTTPException(status_code=409, detail="This group has not drawn names yet.")
-
-        recipient = connection.execute(
-            """
-            SELECT p.id, u.name, w.details AS wishlist
-            FROM draw_version_assignments AS a
-            JOIN participants AS p ON p.group_id = a.group_id AND p.id = a.recipient_id AND p.active = 1
-            JOIN users AS u ON u.id = p.user_id
-            LEFT JOIN wishlists AS w ON w.participant_id = p.id
-            WHERE a.group_id = ? AND a.draw_version_id = ? AND a.giver_id = ?
-            """,
-            (group_id, group["current_draw_version_id"], group["participant_id"]),
-        ).fetchone()
-        if recipient is None:
-            raise HTTPException(status_code=409, detail="An assignment is unavailable for this participant.")
+        group, recipient = require_active_assignment(connection, user.id, group_id)
 
     return Assignment(
         recipient=Recipient(**dict(recipient)),

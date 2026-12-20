@@ -157,18 +157,81 @@ class PreferenceTests(unittest.TestCase):
         self.call(200, "PUT", self.path + "/wishlist", {"details": "A hand-written note"}, "Bob")
         item = self.call(201, "POST", items, {"name": "A mug", "priority": "must_have"}, "Bob")
         bob_wishlist = self.path + f"/participants/{self.ids['Bob']}/wishlist"
-        self.assertEqual(self.call(200, "GET", bob_wishlist)["items"], [item])
-        self.assertEqual(self.call(200, "GET", bob_wishlist)["legacy_details"], "A hand-written note")
+        self.call(409, "GET", bob_wishlist)
+        self.assertEqual(self.call(200, "GET", items, user="Bob")["items"], [item])
+        legacy_wishlist = self.call(200, "GET", self.path + "/wishlist", user="Bob")
+        self.assertEqual(legacy_wishlist["details"], "A hand-written note")
         self.call(401, "GET", bob_wishlist, user=None)
         self.call(404, "GET", bob_wishlist, user="Dan")
         self.call(404, "PATCH", items + f"/{item['id']}", {"name": "Unauthorised"})
         self.call(404, "DELETE", items + f"/{item['id']}")
         self.call(200, "POST", self.path + "/dropout", {}, "Bob")
-        self.call(404, "GET", bob_wishlist)
+        self.call(409, "GET", bob_wishlist)
         self.call(404, "GET", items, user="Bob")
         self.call(404, "GET", self.path + "/restrictions/me", user="Bob")
         self.call(404, "POST", items, {"name": "A mug", "priority": "must_have"}, "Bob")
         self.rules("Alice", "Bob", status=422)
+
+    def test_assigned_recipient_wishlist_is_available_to_giver(self):
+        self.group()
+        items = self.path + "/wishlist/items"
+        for user in ("Bob", "Chloe"):
+            self.call(201, "POST", items, {
+                "name": f"{user}'s gift idea", "priority": "would_love",
+            }, user)
+
+        self.call(200, "POST", self.path + "/draw", {})
+        recipient_id = self.recipient("Alice")
+        wishlist = self.call(
+            200, "GET", self.path + f"/participants/{recipient_id}/wishlist", user="Alice"
+        )
+
+        self.assertEqual(wishlist["participant_id"], recipient_id)
+        self.assertEqual(len(wishlist["items"]), 1)
+        expected_names = {
+            self.ids["Bob"]: "Bob's gift idea",
+            self.ids["Chloe"]: "Chloe's gift idea",
+        }
+        self.assertEqual(wishlist["items"][0]["name"], expected_names[recipient_id])
+
+    def test_giver_cannot_read_a_different_participants_wishlist(self):
+        self.group()
+        self.call(200, "POST", self.path + "/draw", {})
+        recipient_id = self.recipient("Alice")
+        other_participant_id = next(
+            participant_id for participant_id in self.ids.values()
+            if participant_id != recipient_id
+        )
+
+        self.call(
+            404, "GET", self.path + f"/participants/{other_participant_id}/wishlist", user="Alice"
+        )
+
+    def test_non_member_cannot_read_recipient_wishlist(self):
+        self.group()
+        self.call(200, "POST", self.path + "/draw", {})
+        recipient_id = self.recipient("Alice")
+
+        self.call(
+            404, "GET", self.path + f"/participants/{recipient_id}/wishlist", user="Dan"
+        )
+
+    def test_wishlist_access_requires_an_active_assignment(self):
+        self.group()
+
+        self.call(
+            409, "GET", self.path + f"/participants/{self.ids['Bob']}/wishlist", user="Alice"
+        )
+
+    def test_pending_draw_does_not_expose_recipient_wishlist(self):
+        self.group(members=("Bob", "Chloe", "Dan"))
+        self.call(200, "POST", self.path + "/draw", {})
+        result = self.call(200, "POST", self.path + "/dropout", {}, "Dan")
+        self.assertEqual(result["status"], "pending_approval")
+
+        self.call(
+            409, "GET", self.path + f"/participants/{self.ids['Bob']}/wishlist", user="Alice"
+        )
 
     def test_empty_completion_is_idempotent_and_edits_reset_status(self):
         self.group()
@@ -366,6 +429,7 @@ class PreferenceDatabaseAndAlgorithmTests(unittest.TestCase):
              patch("backend.database.GENERAL_REDRAW_MIGRATION", stub), \
              patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", stub), \
              patch("backend.database.DRAW_VERSION_ACTIVITY_MIGRATION", stub), \
+             patch("backend.database.EXCHANGE_DISBANDED_NOTIFICATIONS_MIGRATION", stub), \
              patch("backend.database.SCHEMA_VERSION", 7):
             initialize_database(path)
         with connect_database(path) as connection:
@@ -385,7 +449,7 @@ class PreferenceDatabaseAndAlgorithmTests(unittest.TestCase):
         initialize_database(path)
         initialize_database(path)
         with connect_database(path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 16)
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             for table, (columns, rows) in original.items():

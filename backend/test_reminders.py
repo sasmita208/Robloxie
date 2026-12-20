@@ -262,7 +262,7 @@ class ScheduledReminderMigrationTests(unittest.TestCase):
             )
         initialize_database(path)
         with connect_database(path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 16)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(

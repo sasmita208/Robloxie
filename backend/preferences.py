@@ -13,6 +13,7 @@ from backend.exchange_settings import utc_now
 from backend.groups import (
     CurrentUser, GroupID, GroupInput, ParticipantID, budget_amount,
     enforce_preference_deadline, exchange_status, member_group, organiser_group,
+    require_active_assignment,
 )
 
 
@@ -133,7 +134,9 @@ def get_wishlist_items(group_id: GroupID, request: Request, user: CurrentUser):
 def get_member_wishlist(group_id: GroupID, participant_id: GroupID, request: Request, user: CurrentUser):
     with connect_database(request.app.state.database_path) as connection:
         connection.execute("BEGIN")
-        member_group(connection, user.id, group_id)
+        _, recipient = require_active_assignment(connection, user.id, group_id)
+        if recipient["id"] != participant_id:
+            raise HTTPException(status_code=404, detail="Active participant not found in this exchange.")
         return read_wishlist(connection, group_id, participant_id)
 
 

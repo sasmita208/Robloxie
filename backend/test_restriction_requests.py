@@ -474,7 +474,7 @@ class RestrictionRequestMigrationTests(unittest.TestCase):
         initialize_database(self.path)
         initialize_database(self.path)
         with connect_database(self.path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 16)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0], 2)
@@ -516,7 +516,7 @@ class RestrictionRequestMigrationTests(unittest.TestCase):
             connection.execute("PRAGMA user_version = 12")
         initialize_database(self.path)
         with connect_database(self.path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 16)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(

@@ -138,6 +138,32 @@ def exchange_status(group) -> ExchangeStatus:
     return "drawn" if group["current_draw_version_id"] is not None and group["draw_completed"] else "open"
 
 
+def require_active_assignment(connection, user_id, group_id):
+    group = member_group(connection, user_id, group_id)
+    status = exchange_status(group)
+    if status == "pending_approval":
+        raise HTTPException(status_code=409, detail="Assignments are unavailable until the draw is approved.")
+    if status == "needs_repair":
+        raise HTTPException(status_code=409, detail="Assignments are unavailable until the draw is repaired.")
+    if status != "drawn":
+        raise HTTPException(status_code=409, detail="This group has not drawn names yet.")
+
+    recipient = connection.execute(
+        """
+        SELECT p.id, u.name, w.details AS wishlist
+        FROM draw_version_assignments AS a
+        JOIN participants AS p ON p.group_id = a.group_id AND p.id = a.recipient_id AND p.active = 1
+        JOIN users AS u ON u.id = p.user_id
+        LEFT JOIN wishlists AS w ON w.participant_id = p.id
+        WHERE a.group_id = ? AND a.draw_version_id = ? AND a.giver_id = ?
+        """,
+        (group_id, group["current_draw_version_id"], group["participant_id"]),
+    ).fetchone()
+    if recipient is None:
+        raise HTTPException(status_code=409, detail="An assignment is unavailable for this participant.")
+    return group, recipient
+
+
 def restrictions_finalised(group):
     return (
         group["restrictions_finalised_at"] is not None

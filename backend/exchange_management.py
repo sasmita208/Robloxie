@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Path, Request, Response
 from pydantic import AwareDatetime, BaseModel, model_validator
 
 from backend.database import connect_database, invitation_hash, new_invitation_code
-from backend.exchange_activity import record_activity
+from backend.exchange_activity import record_activity, notify_active_members
 from backend.exchange_settings import (
     Currency, GroupSettings, default_invitation_expiry, invitation_status, utc_now, validate_deadlines,
 )
@@ -160,7 +160,16 @@ def disband_group(group_id: GroupID, request: Request, user: CurrentUser):
             """,
             (now, user.id, now, group_id),
         ).fetchone()
-        record_activity(connection, group_id, "exchange_disbanded", user.id)
+        event_id = record_activity(
+            connection, group_id, "exchange_disbanded", user.id
+        )
+        notify_active_members(
+            connection,
+            group_id,
+            event_id,
+            "exchange_disbanded",
+            f"group:{group_id}:exchange-disbanded",
+        )
         return archive_summary(archived)
 
 

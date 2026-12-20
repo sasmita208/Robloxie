@@ -737,6 +737,7 @@ class DrawVersionMigrationTests(unittest.TestCase):
              patch("backend.database.GENERAL_REDRAW_MIGRATION", self.empty_migration), \
              patch("backend.database.SCHEDULED_REMINDERS_MIGRATION", self.empty_migration), \
              patch("backend.database.DRAW_VERSION_ACTIVITY_MIGRATION", self.empty_migration), \
+             patch("backend.database.EXCHANGE_DISBANDED_NOTIFICATIONS_MIGRATION", self.empty_migration), \
              patch("backend.database.SCHEMA_VERSION", 8):
             initialize_database(self.path)
 
@@ -771,7 +772,7 @@ class DrawVersionMigrationTests(unittest.TestCase):
         initialize_database(self.path)
         initialize_database(self.path)
         with connect_database(self.path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 16)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             active = connection.execute(
@@ -835,7 +836,8 @@ class DrawVersionMigrationTests(unittest.TestCase):
             "SELECT * FROM table_that_does_not_exist;\n",
             encoding="utf-8",
         )
-        with patch("backend.database.DRAW_VERSIONS_MIGRATION", self.empty_migration):
+        with patch("backend.database.DRAW_VERSIONS_MIGRATION", self.empty_migration), \
+            patch("backend.database.EXCHANGE_DISBANDED_NOTIFICATIONS_MIGRATION", self.empty_migration):
             with self.assertRaises(sqlite3.OperationalError):
                 initialize_database(self.path)
         with connect_database(self.path) as connection:
