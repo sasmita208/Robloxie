@@ -1,0 +1,30 @@
+.seasonal-illustration{display:block;flex:none;width:46px;height:38px;overflow:visible;filter:drop-shadow(0 2px 2px #49352d12)}
+.seasonal-note{display:flex;align-items:center;gap:10px;width:fit-content;max-width:100%;margin:14px 0 0;padding:7px 11px;border-left:2px solid #d6b675;border-radius:0 6px 6px 0;background:linear-gradient(100deg,#f5efe4,#fbf8f1);color:#74664f}
+.seasonal-note p{margin:0;font-size:11px;line-height:1.55}
+.seasonal-note-art{width:43px;height:35px}
+.seasonal-empty-illustration{width:86px;height:72px;margin:0 auto 6px;filter:drop-shadow(0 3px 2px #49352d13)}
+.seasonal-empty-state .seasonal-empty-illustration{width:68px;height:58px;margin-bottom:4px}
+.dashboard-seasonal-note{margin-top:11px}
+.overview-seasonal-note{margin:0 0 20px}
+.form-seasonal-note{margin:0 0 15px}
+.form-icon-illustration{width:53px;height:46px;margin:0 auto 13px}
+.notifications-seasonal-note,.profile-seasonal-note{margin-top:14px}
+.reminders-seasonal-note{margin:0 0 17px}
+.wishlist-seasonal-note{width:100%;margin:0 0 16px}
+.wishlist-seasonal-note .seasonal-note-art{width:46px;height:39px}
+.wishlist-seasonal-note p{max-width:680px}
+.exchange-success-illustration{width:66px;height:58px;margin:0 auto 8px}
+.exchange-empty-illustration{width:76px;height:66px;margin:0 auto 4px}
+.exchange-section-art{width:42px;height:36px}
+.draw-header-art{width:35px;height:30px}
+.exchange-options-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:4px}
+.exchange-options-heading h2{margin-bottom:10px}
+.draw-panel-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:7px}
+.draw-panel-heading h2{margin-bottom:6px}
+.exchange-activity-empty{display:flex;align-items:center;gap:9px;padding:12px 0}
+.exchange-activity-empty .muted-copy{margin:0}
+.dashboard-welcome-copy{min-width:0;flex:1}
+.profile-page>.page-title{margin-bottom:13px}
+.profile-seasonal-note{margin:0 0 17px}
+@media(max-width:760px){.seasonal-note{gap:8px;padding:7px 9px}.seasonal-note p{font-size:10px}.overview-seasonal-note{margin-bottom:17px}}
+@media(max-width:520px){.seasonal-empty-illustration{width:80px;height:67px}.seasonal-empty-state .seasonal-empty-illustration{width:64px;height:55px}.seasonal-note-art{width:38px;height:32px}.wishlist-seasonal-note{margin-bottom:13px}}

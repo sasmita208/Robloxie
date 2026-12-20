@@ -1,0 +1,32 @@
+# Local Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local SQLite databases, backups, and journal files
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db.bak
+*.sqlite.bak
+*.sqlite3.bak
+
+# Local secrets and exported tokens
+.env
+.env.*
+!.env.example
+secrets/
+*.key
+*.pem
+*.token
+.token
+.tokens
+token.txt
+tokens.txt
+token.json
+tokens.json
