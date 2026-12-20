@@ -1,5 +1,5 @@
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ConfirmModal from './ConfirmModal.jsx'
 import WishlistItemForm from './WishlistItemForm.jsx'
 import { SeasonalIllustration, SeasonalNote } from './SeasonalIllustrations.jsx'
@@ -11,6 +11,7 @@ import {
   setWishlistCompletion,
   updateWishlistItem,
 } from '../services/wishlists.js'
+import { DEFAULT_POLL_INTERVAL_MS, useVisiblePolling } from '../hooks/useVisiblePolling.js'
 import { toggleExpandedParticipant } from '../utils/wishlistExpansion.js'
 import {
   revealWishlistEditor,
@@ -33,7 +34,7 @@ export default function WishlistSection({
   budget,
 }) {
   const [wishlists, setWishlists] = useState([])
-  const [loadingWishlists, setLoadingWishlists] = useState(true)
+  const [loadedWishlistKey, setLoadedWishlistKey] = useState(null)
   const [expandedParticipantIds, setExpandedParticipantIds] = useState(
     () => new Set()
   )
@@ -45,41 +46,104 @@ export default function WishlistSection({
   const wishlistSectionRef = useRef(null)
   const editorPanelRef = useRef(null)
   const itemNameInputRef = useRef(null)
+  const mountedRef = useRef(false)
+  const wishlistRequestRef = useRef(null)
+  const requestKeyRef = useRef(null)
+  const wishlistRevisionRef = useRef(0)
+  const participant = participants.find(
+    (participant) => String(participant.id) === String(currentUserId)
+  )
+  const ownParticipantId = participant?.id
+  const ownParticipantName = participant?.name
+  const ownParticipant = useMemo(
+    () => ownParticipantId != null
+      ? { id: ownParticipantId, name: ownParticipantName }
+      : null,
+    [ownParticipantId, ownParticipantName],
+  )
+  const requestKey = `${exchangeId}:${currentUserId}:${ownParticipant?.name || ''}:${budget}`
+  const loadingWishlists = loadedWishlistKey !== requestKey
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    requestKeyRef.current = requestKey
+  }, [requestKey])
+
+  const refreshWishlists = useCallback(async () => {
+    if (!ownParticipant) return null
+    if (wishlistRequestRef.current?.key === requestKey) {
+      return wishlistRequestRef.current.promise
+    }
+
+    const revision = wishlistRevisionRef.current
+    const promise = listWishlistsForExchange(
+      exchangeId,
+      [ownParticipant],
+      currentUserId,
+      budget
+    )
+      .then((result) => {
+        if (
+          mountedRef.current
+          && requestKeyRef.current === requestKey
+          && wishlistRevisionRef.current === revision
+        ) {
+          setWishlists((current) => (
+            JSON.stringify(current) === JSON.stringify(result) ? current : result
+          ))
+        }
+        return result
+      })
+      .catch((error) => {
+        if (mountedRef.current && requestKeyRef.current === requestKey) {
+          setFeedback({
+            tone: 'error',
+            message: error.message || 'Could not load your wishlist.',
+          })
+        }
+        return null
+      })
+      .finally(() => {
+        if (wishlistRequestRef.current?.promise === promise) {
+          wishlistRequestRef.current = null
+        }
+      })
+
+    wishlistRequestRef.current = { key: requestKey, promise }
+    return promise
+  }, [budget, currentUserId, exchangeId, ownParticipant, requestKey])
 
   useEffect(() => {
     let active = true
 
-    async function loadWishlists() {
-      setLoadingWishlists(true)
-
-      try {
-        const result = await listWishlistsForExchange(
-          exchangeId,
-          participants,
-          currentUserId,
-          budget
-        )
-
-        if (active) setWishlists(result)
-      } catch (error) {
-        if (active) {
-          setWishlists([])
-          setFeedback({
-            tone: 'error',
-            message: error.message || 'Could not load wishlists.',
-          })
-        }
-      } finally {
-        if (active) setLoadingWishlists(false)
-      }
-    }
-
-    loadWishlists()
+    void refreshWishlists().finally(() => {
+      if (active) setLoadedWishlistKey(requestKey)
+    })
 
     return () => {
       active = false
     }
-  }, [exchangeId, participants, currentUserId, budget])
+  }, [refreshWishlists, requestKey])
+
+  useVisiblePolling(
+    refreshWishlists,
+    (error) => {
+      if (mountedRef.current) {
+        setFeedback({
+          tone: 'error',
+          message: error.message || 'Could not refresh your wishlist.',
+        })
+      }
+    },
+    !loadingWishlists && Boolean(ownParticipant),
+    DEFAULT_POLL_INTERVAL_MS,
+  )
 
   useEffect(() => {
     if (editor) {
@@ -105,6 +169,14 @@ export default function WishlistSection({
     )
   }
 
+  function updateOwnWishlist(update) {
+    setWishlists((current) => current.map((wishlist) => (
+      wishlist.userId === String(currentUserId)
+        ? update(wishlist)
+        : wishlist
+    )))
+  }
+
   function showError(error) {
     setFeedback({
       tone: 'error',
@@ -117,7 +189,7 @@ export default function WishlistSection({
     setFeedback(null)
 
     try {
-      const wishlist = await (
+      const item = await (
         editor.item
           ? updateWishlistItem(
               exchangeId,
@@ -128,7 +200,23 @@ export default function WishlistSection({
           : createWishlistItem(exchangeId, currentUserId, input)
       )
 
-      updateView(wishlist)
+      const savedItem = {
+        ...item,
+        exceedsBudget:
+          item.estimatedPrice !== null
+          && Number(item.estimatedPrice) > Number(budget),
+      }
+      wishlistRevisionRef.current += 1
+      updateOwnWishlist((wishlist) => ({
+        ...wishlist,
+        items: editor.item
+          ? wishlist.items.map((existing) => (
+          existing.id === savedItem.id ? savedItem : existing
+          ))
+          : [...wishlist.items, savedItem],
+        isComplete: false,
+        completedAt: null,
+      }))
       setEditor(null)
       setFeedback({
         tone: 'success',
@@ -145,14 +233,19 @@ export default function WishlistSection({
     if (!deleteTarget) return
 
     try {
-      updateView(
-        await deleteWishlistItem(
-          exchangeId,
-          currentUserId,
-          deleteTarget.id
-        )
+      await deleteWishlistItem(
+        exchangeId,
+        currentUserId,
+        deleteTarget.id
       )
 
+      wishlistRevisionRef.current += 1
+      updateOwnWishlist((wishlist) => ({
+        ...wishlist,
+        items: wishlist.items.filter((item) => item.id !== deleteTarget.id),
+        isComplete: false,
+        completedAt: null,
+      }))
       setDeleteTarget(null)
       setFeedback({
         tone: 'success',
@@ -167,13 +260,13 @@ export default function WishlistSection({
 
   async function toggleComplete(wishlist) {
     try {
-      updateView(
-        await setWishlistCompletion(
-          exchangeId,
-          currentUserId,
-          !wishlist.isComplete
-        )
+      const updatedWishlist = await setWishlistCompletion(
+        exchangeId,
+        currentUserId,
+        !wishlist.isComplete
       )
+      wishlistRevisionRef.current += 1
+      updateView(updatedWishlist)
 
       setFeedback({
         tone: 'success',
@@ -203,8 +296,8 @@ export default function WishlistSection({
           <span className="eyebrow">THOUGHTFUL LITTLE IDEAS</span>
           <h2>Wishlists</h2>
           <p>
-            Browse gift ideas from everyone in this exchange. You can edit
-            your own list at any time.
+            Manage your gift ideas here. Your assigned recipient’s wishlist
+            appears after you reveal your draw.
           </p>
         </div>
 

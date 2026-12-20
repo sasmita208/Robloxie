@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import ConfirmModal from './ConfirmModal.jsx'
 import { Button, Notice } from './UI.jsx'
 import {
@@ -12,22 +12,46 @@ import {
   rejectRestrictionRequest,
   removeRestriction,
 } from '../services/restrictions.js'
+import { DEFAULT_POLL_INTERVAL_MS, useVisiblePolling } from '../hooks/useVisiblePolling.js'
 
 const directionLabel = (direction) =>
   direction === 'bidirectional'
     ? 'Neither person can be assigned to the other'
     : 'The requester cannot be assigned to the selected person'
 
+function hasApprovedBidirectionalRequest(restriction, requests = []) {
+  return requests.some((request) => (
+    request.status === 'approved'
+    && request.direction === 'bidirectional'
+    && (
+      (
+        String(request.requesterId) === String(restriction.fromParticipantId)
+        && String(request.requestedParticipantId) === String(restriction.toParticipantId)
+      )
+      || (
+        String(request.requesterId) === String(restriction.toParticipantId)
+        && String(request.requestedParticipantId) === String(restriction.fromParticipantId)
+      )
+    )
+  ))
+}
+
 export default function RestrictionSection({ exchange, user, onChange }) {
   const [data, setData] = useState(null)
   const [feedback, setFeedback] = useState(null)
   const [busy, setBusy] = useState(false)
-  const [loading, setLoading] = useState(true)
+  const [loadedRequestKey, setLoadedRequestKey] = useState(null)
   const [directions, setDirections] = useState({})
   const [removeTarget, setRemoveTarget] = useState(null)
+  const mountedRef = useRef(false)
+  const exchangeRef = useRef(exchange)
+  const refreshRequestRef = useRef(null)
+  const refreshGenerationRef = useRef(0)
+  const requestKeyRef = useRef(`${exchange.id}:${user.id}`)
+  const currentRequestKey = `${exchange.id}:${user.id}`
+  const loading = loadedRequestKey !== currentRequestKey
 
   const currentParticipantId = String(exchange.currentParticipantId || '')
-  const isOrganizer = exchange.organizerId === user.id
 
   const others = exchange.participants.filter(
     (person) => String(person.id) !== currentParticipantId
@@ -37,40 +61,91 @@ export default function RestrictionSection({ exchange, user, onChange }) {
     (request) => request.status === 'pending'
   ).length
 
-  async function refresh() {
-    const result = await getRestrictionData(exchange, user.id)
-    setData(result)
-    return result
-  }
+  useEffect(() => {
+    exchangeRef.current = exchange
+    requestKeyRef.current = currentRequestKey
+  }, [exchange, currentRequestKey])
+
+  const refresh = useCallback(async (force = false) => {
+    const requestKey = currentRequestKey
+    if (!force && refreshRequestRef.current?.key === requestKey) {
+      return refreshRequestRef.current.promise
+    }
+
+    const generation = refreshGenerationRef.current + 1
+    refreshGenerationRef.current = generation
+    const request = getRestrictionData(exchangeRef.current, user.id)
+      .then((result) => {
+        if (
+          mountedRef.current
+          && requestKeyRef.current === requestKey
+          && refreshGenerationRef.current === generation
+        ) {
+          setData((current) => (
+            JSON.stringify(current) === JSON.stringify(result) ? current : result
+          ))
+        }
+        return result
+      })
+      .finally(() => {
+        if (refreshRequestRef.current?.promise === request) {
+          refreshRequestRef.current = null
+        }
+      })
+
+    refreshRequestRef.current = { key: requestKey, promise: request }
+    return request
+  }, [currentRequestKey, user.id])
 
   useEffect(() => {
     let active = true
+    mountedRef.current = true
 
-    async function load() {
-      setLoading(true)
-      setFeedback(null)
-
-      try {
-        const result = await getRestrictionData(exchange, user.id)
-        if (active) setData(result)
-      } catch (error) {
+    refresh()
+      .catch((error) => {
         if (active) {
           setFeedback({
             tone: 'error',
             message: error.message || 'Could not load restrictions.',
           })
         }
-      } finally {
-        if (active) setLoading(false)
-      }
-    }
-
-    load()
+      })
+      .finally(() => {
+        if (active) setLoadedRequestKey(currentRequestKey)
+      })
 
     return () => {
       active = false
+      mountedRef.current = false
     }
-  }, [exchange.id, user.id])
+  }, [currentRequestKey, refresh])
+
+  const pollRestrictions = useCallback(async () => {
+    try {
+      await refresh()
+    } catch (error) {
+      if (mountedRef.current) {
+        setFeedback({
+          tone: 'error',
+          message: error.message || 'Could not refresh restrictions.',
+        })
+      }
+    }
+  }, [refresh])
+
+  useVisiblePolling(
+    pollRestrictions,
+    (error) => {
+      if (mountedRef.current) {
+        setFeedback({
+          tone: 'error',
+          message: error.message || 'Could not refresh restrictions.',
+        })
+      }
+    },
+    !loading,
+    DEFAULT_POLL_INTERVAL_MS,
+  )
 
   async function perform(action, successMessage) {
     if (busy) return false
@@ -80,8 +155,8 @@ export default function RestrictionSection({ exchange, user, onChange }) {
 
     try {
       await action()
-      await refresh()
-      onChange?.()
+      await refresh(true)
+      await onChange?.()
       setFeedback({ tone: 'success', message: successMessage })
       return true
     } catch (error) {
@@ -118,7 +193,8 @@ export default function RestrictionSection({ exchange, user, onChange }) {
   async function submitManualRestriction(event) {
     event.preventDefault()
 
-    const form = new FormData(event.currentTarget)
+    const formElement = event.currentTarget
+    const form = new FormData(formElement)
 
     const succeeded = await perform(
       () =>
@@ -131,7 +207,7 @@ export default function RestrictionSection({ exchange, user, onChange }) {
       'The restriction was added. Finalise restrictions again before the draw.'
     )
 
-    if (succeeded) event.currentTarget.reset()
+    if (succeeded) formElement.reset()
   }
 
   function approve(request) {
@@ -152,6 +228,10 @@ export default function RestrictionSection({ exchange, user, onChange }) {
   function confirmRemoveRestriction() {
     if (!removeTarget) return
 
+    const coveredByApprovedRequest = hasApprovedBidirectionalRequest(
+      removeTarget,
+      data?.requests
+    )
     perform(
       () =>
         removeRestriction(
@@ -159,11 +239,17 @@ export default function RestrictionSection({ exchange, user, onChange }) {
           user.id,
           removeTarget.id
         ),
-      'The restriction was removed. Finalise restrictions again before the draw.'
+      coveredByApprovedRequest
+        ? 'The organiser-defined restriction was removed. The approved bidirectional participant request still applies. Finalise restrictions again before the draw.'
+        : 'The restriction was removed. Finalise restrictions again before the draw.'
     )
 
     setRemoveTarget(null)
   }
+
+  const removeTargetHasApprovedRequest = removeTarget
+    ? hasApprovedBidirectionalRequest(removeTarget, data?.requests)
+    : false
 
   if (loading) {
     return (
@@ -235,7 +321,10 @@ export default function RestrictionSection({ exchange, user, onChange }) {
             <div className="restriction-subheading">
               <div>
                 <h3 id="restriction-requests-title">Participant requests</h3>
-                <p>Reasons are visible to organisers only.</p>
+                <p>
+                  Approved participant requests are separate from organiser-defined
+                  restrictions and continue to affect the draw.
+                </p>
               </div>
               <span className="restriction-count">
                 {data.requests.filter((request) => request.status === 'pending').length} pending
@@ -318,7 +407,7 @@ export default function RestrictionSection({ exchange, user, onChange }) {
 
                     {request.status === 'approved' && (
                       <p className="restriction-direction">
-                        {directionLabel(request.direction)}
+                        Source: approved participant request. {directionLabel(request.direction)}
                       </p>
                     )}
                   </article>
@@ -339,7 +428,10 @@ export default function RestrictionSection({ exchange, user, onChange }) {
             <div className="restriction-subheading">
               <div>
                 <h3 id="active-restrictions-title">Active restrictions</h3>
-                <p>Only these restrictions are considered when finalised.</p>
+                <p>
+                  These are organiser-defined restrictions. Approved participant
+                  requests are listed separately above.
+                </p>
               </div>
               <span className="restriction-count">
                 {data.activeRestrictions.length} active
@@ -354,7 +446,14 @@ export default function RestrictionSection({ exchange, user, onChange }) {
                       <strong>{restriction.fromParticipantName}</strong>
                       <span className="restriction-arrow">→</span>
                       <strong>{restriction.toParticipantName}</strong>
+                      <small>Source: organiser-defined restriction</small>
                       <small>{directionLabel(restriction.direction)}</small>
+                      {hasApprovedBidirectionalRequest(restriction, data.requests) && (
+                        <small>
+                          Also covered by an approved bidirectional participant
+                          request, which remains active if this restriction is removed.
+                        </small>
+                      )}
                     </span>
 
                     <Button
@@ -576,11 +675,13 @@ export default function RestrictionSection({ exchange, user, onChange }) {
       <ConfirmModal
         open={Boolean(removeTarget)}
         title="Remove this restriction?"
-        description={`Remove the restriction between ${
-          removeTarget?.fromParticipantName || 'these participants'
-        } and ${
-          removeTarget?.toParticipantName || 'the selected participant'
-        }? You’ll need to finalise restrictions again before running the draw.`}
+        description={removeTargetHasApprovedRequest
+          ? `Remove the organiser-defined restriction between ${removeTarget?.fromParticipantName || 'these participants'} and ${removeTarget?.toParticipantName || 'the selected participant'}? The approved bidirectional participant request will remain active and will continue to exclude both assignments. You’ll need to finalise restrictions again before running the draw.`
+          : `Remove the restriction between ${
+            removeTarget?.fromParticipantName || 'these participants'
+          } and ${
+            removeTarget?.toParticipantName || 'the selected participant'
+          }? You’ll need to finalise restrictions again before running the draw.`}
         confirmLabel="Remove restriction"
         cancelLabel="Keep restriction"
         onClose={() => setRemoveTarget(null)}

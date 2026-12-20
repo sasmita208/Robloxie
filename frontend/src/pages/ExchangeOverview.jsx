@@ -1,51 +1,141 @@
 
-import { useCallback, useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { SeasonalIllustration, SeasonalNote } from '../components/SeasonalIllustrations.jsx'
 import WishlistSection from '../components/WishlistSection.jsx'
 import RestrictionSection from '../components/RestrictionSection.jsx'
 import DrawSection from '../components/DrawSection.jsx'
+import GiftProgress from '../components/GiftProgress.jsx'
 import { useAuth } from '../context/useAuth.js'
-import { getBackendGroup } from '../services/groups.js'
+import { Notice } from '../components/UI.jsx'
+import ConfirmModal from '../components/ConfirmModal.jsx'
+import {
+  getBackendGroup,
+  withdrawFromBackendGroup,
+} from '../services/groups.js'
+import {
+  DEFAULT_POLL_INTERVAL_MS,
+  useVisiblePolling,
+} from '../hooks/useVisiblePolling.js'
 import { money } from '../utils/format.js'
 
 export default function ExchangeOverview() {
   const { id } = useParams()
   const { user } = useAuth()
+  const navigate = useNavigate()
+
+  const [leaveModal, setLeaveModal] = useState(false)
+  const [leaving, setLeaving] = useState(false)
+  const [leaveError, setLeaveError] = useState('')
 
   const [exchange, setExchange] = useState(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  const [loadResult, setLoadResult] = useState({ id: null, error: '' })
+  const [syncError, setSyncError] = useState('')
+  const exchangeRequestRef = useRef(null)
+  const exchangeRequestGenerationRef = useRef(0)
+  const latestExchangeIdRef = useRef(id)
+  const mountedRef = useRef(false)
+  const loading = loadResult.id !== id
+  const error = loadResult.id === id ? loadResult.error : ''
 
-  const refreshExchange = useCallback(async () => {
-    const result = await getBackendGroup(id)
-    setExchange(result)
-    return result
+  useEffect(() => {
+    latestExchangeIdRef.current = id
   }, [id])
 
   useEffect(() => {
-    let active = true
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
-    async function loadExchange() {
-      setLoading(true)
-      setError('')
-
-      try {
-        const result = await getBackendGroup(id)
-        if (active) setExchange(result)
-      } catch (err) {
-        if (active) setError(err.message || 'Could not load this exchange.')
-      } finally {
-        if (active) setLoading(false)
-      }
+  const refreshExchange = useCallback(async (force = false) => {
+    if (!force && exchangeRequestRef.current?.id === id) {
+      return exchangeRequestRef.current.promise
     }
 
-    loadExchange()
+    const generation = exchangeRequestGenerationRef.current + 1
+    exchangeRequestGenerationRef.current = generation
+    const request = getBackendGroup(id)
+      .then((result) => {
+        if (
+          mountedRef.current
+          && latestExchangeIdRef.current === id
+          && exchangeRequestGenerationRef.current === generation
+        ) {
+          setExchange((current) => (
+            JSON.stringify(current) === JSON.stringify(result) ? current : result
+          ))
+          setSyncError('')
+        }
+        return result
+      })
+      .catch((requestError) => {
+        if (
+          mountedRef.current
+          && latestExchangeIdRef.current === id
+          && exchangeRequestGenerationRef.current === generation
+        ) {
+          setSyncError(requestError.message || 'Could not refresh exchange details.')
+        }
+        throw requestError
+      })
+      .finally(() => {
+        if (exchangeRequestRef.current?.promise === request) {
+          exchangeRequestRef.current = null
+        }
+      })
+
+    exchangeRequestRef.current = { id, promise: request }
+    return request
+  }, [id])
+
+  const refreshExchangeAfterRestrictionChange = useCallback(
+    () => refreshExchange(true),
+    [refreshExchange],
+  )
+
+  useEffect(() => {
+    let active = true
+    refreshExchange()
+      .then(() => {
+        if (active) setLoadResult({ id, error: '' })
+      })
+      .catch((requestError) => {
+        if (active) {
+          setLoadResult({
+            id,
+            error: requestError.message || 'Could not load this exchange.',
+          })
+        }
+      })
 
     return () => {
       active = false
     }
-  }, [id])
+  }, [id, refreshExchange])
+
+  useVisiblePolling(
+    refreshExchange,
+    (pollError) => setSyncError(pollError.message || 'Could not refresh exchange details.'),
+    Boolean(exchange) && !loading,
+    DEFAULT_POLL_INTERVAL_MS,
+  )
+
+  async function confirmLeaveExchange() {
+    setLeaving(true)
+    setLeaveError('')
+
+    try {
+      await withdrawFromBackendGroup(id)
+      navigate('/dashboard')
+    } catch (err) {
+      setLeaveError(err.message || 'Could not leave this exchange.')
+      setLeaveModal(false)
+    } finally {
+      setLeaving(false)
+    }
+  }
 
   if (loading) {
     return (
@@ -104,14 +194,35 @@ export default function ExchangeOverview() {
           </p>
         </div>
 
-        {isOrganizer && (
-          <span className="organizer-badge">✦ You’re organising</span>
-        )}
+        <div className="overview-head-actions">
+          {isOrganizer && (
+            <span className="organizer-badge">✦ You’re organising</span>
+          )}
+
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => setLeaveModal(true)}
+            disabled={leaving}
+          >
+            Leave exchange
+          </button>
+        </div>
       </div>
+
+      {leaveError && (
+        <Notice tone="error">{leaveError}</Notice>
+      )}
 
       <SeasonalNote motif="holly" className="overview-seasonal-note">
         A thoughtful wishlist and a little discretion make the surprise lovely.
       </SeasonalNote>
+
+      {syncError && (
+        <Notice tone="error">
+          Some exchange updates may be delayed. {syncError}
+        </Notice>
+      )}
 
       <div className="overview-stats">
         <div>
@@ -199,8 +310,19 @@ export default function ExchangeOverview() {
         <p><b>Participants:</b> {exchange.participantCount}</p>
       </section>
 
+      <section className="content-panel">
+        <GiftProgress
+          exchangeId={exchange.id}
+          isOrganizer={isOrganizer}
+          drawStatus={exchange.drawStatus}
+          drawVersion={exchange.drawVersion}
+          viewerKey={user.id}
+        />
+      </section>
+
       <div className="overview-grid lower-overview">
         <WishlistSection
+          key={`wishlist-${exchange.id}:${user.id}`}
           exchangeId={exchange.id}
           participants={participants}
           currentUserId={exchange.currentParticipantId}
@@ -209,11 +331,24 @@ export default function ExchangeOverview() {
         />
 
         <RestrictionSection
+          key={`restrictions-${exchange.id}:${user.id}`}
           exchange={exchange}
           user={user}
-          onChange={refreshExchange}
+          onChange={refreshExchangeAfterRestrictionChange}
         />
       </div>
+
+      <ConfirmModal
+        open={leaveModal}
+        title="Leave this exchange?"
+        description="You'll be removed from this gift circle. If you're the organiser, ownership will automatically transfer to the eligible active participant with the lowest participant ID. If no eligible successor exists, you'll need to transfer ownership manually or disband the exchange. If a draw has already happened, it will be invalidated and a fresh draw may need approval."
+        confirmLabel={leaving ? 'Leaving…' : 'Leave exchange'}
+        cancelLabel="Stay in exchange"
+        onClose={() => {
+          if (!leaving) setLeaveModal(false)
+        }}
+        onConfirm={confirmLeaveExchange}
+      />
     </>
   )
 }

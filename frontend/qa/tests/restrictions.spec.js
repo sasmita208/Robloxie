@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures.js'
+import { mockedUserForToken, test, expect } from '../fixtures.js'
 import { createExchange, freshAccount, joinExchange, login, logout, signup } from '../helpers.js'
 
 test.describe('Restriction requests and organiser review', () => {
@@ -175,6 +175,67 @@ test.describe('Restriction requests and organiser review', () => {
     await expect(page.locator('#restrictions .restriction-status-rejected')).toBeVisible()
     await expect(page.locator('#restrictions').getByText('A private request.')).toBeVisible()
   })
+
+  test('removing an overlapping organiser restriction explains the approved request remains active', async ({ page }) => {
+    const owner = freshAccount('QA Overlap Restriction Organiser')
+    const member = freshAccount('QA Overlap Restriction Member')
+    await mockOverlapRestrictionApi(page)
+    await signup(page, owner)
+    const exchange = await createExchange(page, { name: 'QA Overlapping Restriction Sources' })
+    const exchangeUrl = page.url()
+    await logout(page)
+
+    await signup(page, member)
+    await page.goto('/exchange/join')
+    await page.getByLabel('Invite code').fill(exchange.inviteCode)
+    await page.getByRole('button', { name: /Find my exchange/ }).click()
+    await expect(page).toHaveURL(/\/exchange\/42$/)
+    const memberRestrictions = page.locator('#restrictions')
+    await memberRestrictions.getByLabel('Participant').selectOption({ label: owner.name })
+    await memberRestrictions.getByLabel('Optional reason').fill('Please keep this pair separate.')
+    await memberRestrictions.getByRole('button', { name: 'Send private request' }).click()
+    await expect(memberRestrictions.locator('.restriction-status-pending')).toBeVisible()
+    await logout(page)
+
+    await login(page, owner)
+    await page.goto(exchangeUrl)
+    const organizerRestrictions = page.locator('#restrictions')
+    const requestCard = organizerRestrictions
+      .locator('.restriction-request-card')
+      .filter({ hasText: 'Please keep this pair separate.' })
+    await requestCard.getByLabel(`Approval type for ${member.name}'s request`).selectOption('bidirectional')
+    await requestCard.getByRole('button', { name: 'Approve request' }).click()
+    await expect(requestCard).toContainText('Source: approved participant request')
+
+    await organizerRestrictions.getByLabel('Person A').selectOption({ label: owner.name })
+    await organizerRestrictions.getByLabel('Person B').selectOption({ label: member.name })
+    await organizerRestrictions.getByRole('button', { name: 'Add restriction' }).click()
+
+    const manualRestriction = organizerRestrictions
+      .locator('.active-restriction-list li')
+      .filter({ hasText: owner.name })
+      .filter({ hasText: member.name })
+    await expect(manualRestriction).toContainText('Source: organiser-defined restriction')
+    await expect(manualRestriction).toContainText(
+      'Also covered by an approved bidirectional participant request',
+    )
+    await manualRestriction.getByRole('button', {
+      name: `Remove restriction from ${owner.name} to ${member.name}`,
+    }).click()
+
+    const confirmation = page.getByRole('dialog')
+    await expect(confirmation).toContainText(
+      'The approved bidirectional participant request will remain active',
+    )
+    await confirmation.getByRole('button', { name: 'Remove restriction' }).click()
+
+    await expect(organizerRestrictions.locator('.active-restriction-list li')).toHaveCount(0)
+    await expect(requestCard).toContainText('Source: approved participant request')
+    await expect(organizerRestrictions).toContainText(
+      'The approved bidirectional participant request still applies',
+    )
+    await expect(organizerRestrictions.locator('.restriction-final-state.needs-review')).toBeVisible()
+  })
 })
 
 async function assertRestrictionLayout(page) {
@@ -189,4 +250,167 @@ async function assertRestrictionLayout(page) {
     expect(layout.panelRight, `Restriction panel exceeds the viewport at ${viewport.width}px: ${JSON.stringify(layout)}`).toBeLessThanOrEqual(layout.viewport + 1)
   }
   await page.setViewportSize({ width: 1280, height: 800 })
+}
+
+async function mockOverlapRestrictionApi(page) {
+  const groupId = 42
+  const invitationCode = '0123456789abcdef'
+  const participants = []
+  const participantIds = new Map()
+  const requests = []
+  let nextParticipantId = 1
+  let nextRequestId = 1
+  let group = null
+
+  function groupResponse(user) {
+    return {
+      id: groupId,
+      name: group.name,
+      description: group.description,
+      budget: group.budget,
+      currency: group.currency,
+      exchange_date: group.exchangeDate,
+      time_zone: 'Asia/Kolkata',
+      wishlist_deadline: null,
+      invitation_code: invitationCode,
+      organiser_id: group.organizerId,
+      is_organiser: user.id === group.organizerId,
+      participant_id: participantIds.get(user.id),
+      participant_count: participants.length,
+      active_draw_version_id: null,
+      status: 'open',
+      restrictions_finalised: false,
+      restrictions_finalised_at: null,
+      participants: participants.map((participant) => ({
+        id: participant.id,
+        user_id: participant.user.id,
+        name: participant.user.name,
+        avatar: 'tree',
+        avatar_url: null,
+        avatar_fallback: 'tree',
+      })),
+    }
+  }
+
+  const reply = (route, status, data) => route.fulfill({
+    status,
+    contentType: 'application/json',
+    body: data === null ? '' : JSON.stringify(data),
+  })
+
+  await page.route('http://127.0.0.1:8000/groups**', async (route) => {
+    const url = new URL(route.request().url())
+    const path = url.pathname
+    const method = route.request().method()
+    const body = ['POST', 'PATCH', 'PUT'].includes(method)
+      ? route.request().postDataJSON()
+      : null
+    const token = route.request().headers().authorization?.replace(/^Bearer /, '')
+    const user = mockedUserForToken(page, token)
+    if (!user) return reply(route, 401, { detail: 'Not authenticated.' })
+
+    if (path === '/groups' && method === 'POST') {
+      group = {
+        name: body.name,
+        description: body.description,
+        budget: Number(body.budget),
+        currency: body.currency,
+        exchangeDate: body.exchange_date,
+        organizerId: user.id,
+      }
+      const ownerParticipant = { id: nextParticipantId++, user }
+      participants.push(ownerParticipant)
+      participantIds.set(user.id, ownerParticipant.id)
+      return reply(route, 201, { id: groupId })
+    }
+
+    if (path === '/groups' && method === 'GET') {
+      return reply(
+        route,
+        200,
+        group && participantIds.has(user.id) ? [groupResponse(user)] : [],
+      )
+    }
+
+    if (path === '/groups/join' && method === 'POST') {
+      if (!group || body.invitation_code !== invitationCode) {
+        return reply(route, 404, { detail: 'Exchange not found.' })
+      }
+      if (!participantIds.has(user.id)) {
+        const participant = { id: nextParticipantId++, user }
+        participants.push(participant)
+        participantIds.set(user.id, participant.id)
+      }
+      return reply(route, 201, { id: groupId })
+    }
+
+    const segments = path.split('/').filter(Boolean)
+    if (
+      !group
+      || Number(segments[1]) !== groupId
+      || !participantIds.has(user.id)
+    ) {
+      return reply(route, 404, { detail: 'Exchange not found.' })
+    }
+
+    if (segments.length === 2 && method === 'GET') {
+      return reply(route, 200, groupResponse(user))
+    }
+
+    if (
+      segments[2] === 'restriction-requests'
+      && segments[3] === 'mine'
+      && method === 'GET'
+    ) {
+      const participantId = participantIds.get(user.id)
+      return reply(
+        route,
+        200,
+        { requests: requests.filter((request) => request.requester_participant_id === participantId) },
+      )
+    }
+
+    if (segments[2] === 'restriction-requests' && segments.length === 3) {
+      if (method === 'GET') {
+        return reply(route, 200, { requests })
+      }
+      if (method === 'POST') {
+        const requesterId = participantIds.get(user.id)
+        const target = participants.find(
+          (participant) => participant.id === body.target_participant_id,
+        )
+        const requester = participants.find((participant) => participant.id === requesterId)
+        const request = {
+          id: nextRequestId++,
+          requester_participant_id: requesterId,
+          requester_name: requester.user.name,
+          target_participant_id: target.id,
+          target_name: target.user.name,
+          reason: body.reason,
+          status: 'pending',
+          behavior: null,
+          created_at: new Date().toISOString(),
+        }
+        requests.push(request)
+        return reply(route, 201, request)
+      }
+    }
+
+    if (segments[2] === 'restriction-requests' && method === 'PATCH') {
+      const request = requests.find((entry) => entry.id === Number(segments[3]))
+      request.status = body.decision === 'approve' ? 'approved' : 'rejected'
+      request.behavior = body.behavior || null
+      return reply(route, 200, request)
+    }
+
+    if (segments[2] === 'restrictions' && segments.length === 3) {
+      if (method === 'GET') return reply(route, 200, { pairs: group.restrictions || [] })
+      if (method === 'PUT') {
+        group.restrictions = body.pairs
+        return reply(route, 200, { pairs: group.restrictions })
+      }
+    }
+
+    return reply(route, 404, { detail: 'Not found.' })
+  })
 }

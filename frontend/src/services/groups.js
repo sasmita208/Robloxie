@@ -71,6 +71,12 @@ export async function joinBackendGroup(invitationCode) {
 
   return getBackendGroup(joined.id)
 }
+export async function withdrawFromBackendGroup(id) {
+  return apiClient.post(`/groups/${numericGroupId(id)}/dropout`, {})
+}
+export async function disbandBackendGroup(id) {
+  return apiClient.post(`/groups/${numericGroupId(id)}/disband`, {})
+}
 
 export async function runBackendDraw(id) {
   return apiClient.post(`/groups/${numericGroupId(id)}/draw`, {})

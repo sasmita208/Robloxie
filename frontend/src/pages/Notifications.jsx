@@ -1,10 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { PageTitle } from '../components/UI.jsx'
 import { SeasonalIllustration, SeasonalNote } from '../components/SeasonalIllustrations.jsx'
 import { useAuth } from '../context/useAuth.js'
-import { getExchangeForMember } from '../services/exchanges.js'
-import { getNotifications, markAllNotificationsRead, markNotificationRead } from '../services/notifications.js'
+import { useVisiblePolling } from '../hooks/useVisiblePolling.js'
+import { getBackendGroup } from '../services/groups.js'
+import {
+  getNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
+} from '../services/notifications.js'
 import './Notifications.css'
 
 function notificationTime(notification) {
@@ -47,44 +52,175 @@ function groupNotifications(notifications) {
 export default function Notifications() {
   const { user } = useAuth()
   const navigate = useNavigate()
-  const [notifications, setNotifications] = useState(() => getNotifications())
-  const [feedback, setFeedback] = useState('')
+  const currentUserId = user?.id || null
+  const [notificationState, setNotificationState] = useState({
+    userId: null,
+    notifications: [],
+    status: 'loading',
+    error: '',
+  })
+  const [feedbackState, setFeedbackState] = useState({ userId: null, message: '' })
+  const [pendingState, setPendingState] = useState({ userId: null, ids: new Set() })
+  const [markAllState, setMarkAllState] = useState({ userId: null, pending: false })
+  const latestUserIdRef = useRef(currentUserId)
+  const refreshRequestRef = useRef(null)
+  const notificationRevisionRef = useRef(0)
+  const currentNotificationState = notificationState.userId === currentUserId
+    ? notificationState
+    : { notifications: [], status: 'loading', error: '' }
+  const notifications = currentNotificationState.notifications
+  const loadState = currentNotificationState.status
+  const loadError = currentNotificationState.error
+  const feedback = feedbackState.userId === currentUserId ? feedbackState.message : ''
+  const pendingIds = pendingState.userId === currentUserId ? pendingState.ids : new Set()
+  const markingAll = markAllState.userId === currentUserId && markAllState.pending
 
   useEffect(() => {
-    const refreshNotifications = () => setNotifications(getNotifications())
-    window.addEventListener('robloxie:notifications-updated', refreshNotifications)
-    window.addEventListener('storage', refreshNotifications)
-    return () => {
-      window.removeEventListener('robloxie:notifications-updated', refreshNotifications)
-      window.removeEventListener('storage', refreshNotifications)
-    }
-  }, [])
+    latestUserIdRef.current = currentUserId
+    refreshRequestRef.current = null
+    notificationRevisionRef.current += 1
+  }, [currentUserId])
 
-  function markRead(notificationId) {
-    markNotificationRead(notificationId)
-    setNotifications(getNotifications())
+  const refresh = useCallback(async () => {
+    const userId = currentUserId
+    if (!userId) return
+    if (refreshRequestRef.current?.userId === userId) {
+      return refreshRequestRef.current.promise
+    }
+
+    const revision = notificationRevisionRef.current
+    const request = getNotifications()
+      .then((result) => {
+        if (
+          latestUserIdRef.current === userId
+          && notificationRevisionRef.current === revision
+        ) {
+          setNotificationState((current) => (
+            current.userId === userId
+            && current.status === 'loaded'
+            && current.error === ''
+            && JSON.stringify(current.notifications) === JSON.stringify(result)
+              ? current
+              : { userId, notifications: result, status: 'loaded', error: '' }
+          ))
+          setFeedbackState({ userId, message: '' })
+        }
+        return result
+      })
+      .finally(() => {
+        if (refreshRequestRef.current?.promise === request) {
+          refreshRequestRef.current = null
+        }
+      })
+
+    refreshRequestRef.current = { userId, promise: request }
+    return request
+  }, [currentUserId])
+
+  const handleRefreshError = useCallback((error) => {
+    const userId = currentUserId
+    if (latestUserIdRef.current === userId) {
+      const message = error.message || 'Could not load notifications.'
+      setNotificationState((current) => {
+        const sameUser = current.userId === userId
+        return {
+          userId,
+          notifications: sameUser ? current.notifications : [],
+          status: sameUser && current.status === 'loaded' ? 'loaded' : 'error',
+          error: message,
+        }
+      })
+      setFeedbackState({ userId, message })
+    }
+  }, [currentUserId])
+
+  useEffect(() => {
+    if (currentUserId) void refresh().catch(handleRefreshError)
+  }, [currentUserId, handleRefreshError, refresh])
+
+  useVisiblePolling(refresh, handleRefreshError, Boolean(currentUserId))
+
+  function changePending(notificationId, pending) {
+    setPendingState((current) => {
+      const next = new Set(current.userId === currentUserId ? current.ids : [])
+      if (pending) next.add(notificationId)
+      else next.delete(notificationId)
+      return { userId: currentUserId, ids: next }
+    })
   }
 
-  function openNotification(notification) {
-    markRead(notification.id)
-    if (!notification.exchangeId) {
-      setFeedback('This notification does not link to an exchange.')
+  async function markRead(notificationId) {
+    if (pendingIds.has(notificationId)) return false
+    changePending(notificationId, true)
+    setFeedbackState({ userId: currentUserId, message: '' })
+    try {
+      const updated = await markNotificationRead(notificationId)
+      notificationRevisionRef.current += 1
+      setNotificationState((current) => {
+        if (current.userId !== currentUserId) return current
+        return {
+          ...current,
+          notifications: current.notifications.map((notification) => (
+            notification.id === notificationId ? updated : notification
+          )),
+        }
+      })
+      return true
+    } catch (error) {
+      setFeedbackState({
+        userId: currentUserId,
+        message: error.message || 'Could not mark this notification as read.',
+      })
+      return false
+    } finally {
+      changePending(notificationId, false)
+    }
+  }
+
+    async function openNotification(notification) {
+    setFeedbackState({ userId: currentUserId, message: '' })
+    if (!notification.read && !await markRead(notification.id)) return
+
+    if (notification.type === 'exchange_disbanded') {
+      navigate('/dashboard')
       return
     }
 
-    const exchange = getExchangeForMember(notification.exchangeId, user.id)
-    if (!exchange) {
-      setFeedback('This exchange is no longer available to you.')
-      return
+    try {
+      await getBackendGroup(notification.groupId)
+      navigate(notification.href)
+    } catch (error) {
+      setFeedbackState({
+        userId: currentUserId,
+        message: error.message || 'This exchange is no longer available to you.',
+      })
     }
-
-    navigate(`/exchange/${encodeURIComponent(notification.exchangeId)}#draw`)
   }
 
-  function markAllRead() {
-    markAllNotificationsRead()
-    setNotifications(getNotifications())
-    setFeedback('')
+  async function markAllRead() {
+    if (markingAll) return
+    setMarkAllState({ userId: currentUserId, pending: true })
+    setFeedbackState({ userId: currentUserId, message: '' })
+    try {
+      await markAllNotificationsRead()
+      notificationRevisionRef.current += 1
+      setNotificationState((current) => {
+        if (current.userId !== currentUserId) return current
+        return {
+          ...current,
+          notifications: current.notifications.map((notification) => (
+            notification.read ? notification : { ...notification, read: true }
+          )),
+        }
+      })
+    } catch (error) {
+      setFeedbackState({
+        userId: currentUserId,
+        message: error.message || 'Could not mark all notifications as read.',
+      })
+    } finally {
+      setMarkAllState({ userId: currentUserId, pending: false })
+    }
   }
 
   const groups = groupNotifications(notifications)
@@ -93,23 +229,28 @@ export default function Notifications() {
   return <section className="notifications-page">
     <div className="notifications-title-row">
       <PageTitle eyebrow="YOUR LITTLE UPDATES" title="Notifications" detail="A quiet corner for the latest news from your exchanges." />
-      {unreadCount > 0 && <button className="button button-secondary notifications-mark-all" type="button" onClick={markAllRead}>Mark all as read</button>}
+      {unreadCount > 0 && <button className="button button-secondary notifications-mark-all" type="button" onClick={markAllRead} disabled={markingAll}>{markingAll ? 'Marking…' : 'Mark all as read'}</button>}
     </div>
     <SeasonalNote motif="bell" className="notifications-seasonal-note">A little space for updates, whenever they arrive.</SeasonalNote>
-    {feedback && <p className="notifications-feedback" role="status">{feedback}</p>}
-    {groups.length ? <div className="notifications-groups">
+    {feedback && loadState !== 'error' && <p className="notifications-feedback" role="alert">{feedback}</p>}
+    {loadState === 'loading' ? <p role="status">Loading notifications…</p>
+      : loadState === 'error' ? <div className="notifications-feedback" role="alert">
+        <p>{loadError}</p>
+        <button className="button button-secondary" type="button" onClick={() => void refresh().catch(handleRefreshError)}>Try again</button>
+      </div>
+        : groups.length ? <div className="notifications-groups">
       {groups.map(([label, items]) => <section className="notifications-group" key={label} aria-label={label}>
         <h2>{label}</h2>
         <div className="notifications-list">{items.map((notification) => <article className={`notification-card ${notification.read ? 'notification-read' : 'notification-unread'}`} key={notification.id}>
-          <button className="notification-open" type="button" onClick={() => openNotification(notification)} aria-label={`Open notification: ${notification.title}`}>
+          <button className="notification-open" type="button" onClick={() => void openNotification(notification)} aria-label={`Open notification: ${notification.title}`}>
             <span className="notification-emblem" aria-hidden="true">{notification.read ? '✦' : '✳'}</span>
             <span className="notification-copy">
               <span className="notification-card-heading"><strong>{notification.title}</strong><span className={`notification-status ${notification.read ? 'status-read' : 'status-unread'}`}>{notification.read ? 'Read' : 'Unread'}</span></span>
-              <span className="notification-description">{notification.message || notification.description || 'Open to view this exchange update.'}</span>
+              <span className="notification-description">{notification.message}</span>
               <time dateTime={notification.createdAt}>{notificationTime(notification)}</time>
             </span>
           </button>
-          {!notification.read && <button className="notification-mark-read" type="button" onClick={() => markRead(notification.id)}>Mark as read</button>}
+          {!notification.read && <button className="notification-mark-read" type="button" onClick={() => void markRead(notification.id)} disabled={pendingIds.has(notification.id)}>{pendingIds.has(notification.id) ? 'Marking…' : 'Mark as read'}</button>}
         </article>)}</div>
       </section>)}
     </div> : <div className="empty-state notifications-empty seasonal-empty-state">

@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
 import { setSessionForTesting } from './auth.js'
 import { approveRecoveryDraw, createExchange, discardRecoveryCandidate, getExchange, getOwnAssignment, getRecoveryReview, joinExchange, leaveExchange, prepareRecoveryDraw, redrawExchange, runDraw } from './exchanges.js'
-import { getNotifications } from './notifications.js'
 import { createRestriction, finalizeRestrictions } from './restrictions.js'
 import { getDrawHistoryEvents } from '../utils/drawHistory.js'
 
@@ -72,7 +71,6 @@ describe('dropout recovery draw approval', () => {
     for (const participant of updated.participants) {
       signIn(participant.id)
       assert.equal(getOwnAssignment(exchange.id).status, 'redraw-required')
-      assert.ok(getNotifications().some((notice) => notice.type === 'redraw-required'))
     }
     assert.throws(() => prepareRecoveryDraw(exchange.id, memberA), /Only the organiser/)
     assert.throws(() => redrawExchange(exchange.id, owner), /only when a valid draw is active/)
@@ -124,7 +122,6 @@ describe('dropout recovery draw approval', () => {
     for (const participant of active.participants) {
       signIn(participant.id)
       assert.equal(getOwnAssignment(exchange.id).status, 'ready')
-      assert.ok(getNotifications().some((notice) => notice.type === 'new-assignments-released'))
     }
   })
 

@@ -4,7 +4,6 @@ import { setSessionForTesting } from './auth.js'
 import { approveRecoveryDraw, createExchange, disbandExchange, discardRecoveryCandidate, getExchange, getExchangeForMember, getOwnAssignment, getRecoveryReview, joinExchange, leaveExchange, listForUser, prepareRecoveryDraw, redrawExchange, runDraw, transferOwnership } from './exchanges.js'
 import { inviteCodeFromSearch, createInvitationLink, protectedReturnTo } from '../utils/invitationLinks.js'
 import { createRestriction, finalizeRestrictions } from './restrictions.js'
-import { getNotifications } from './notifications.js'
 
 const data = new Map()
 globalThis.window = {
@@ -231,11 +230,6 @@ describe('exchange invitations, membership and draws', () => {
     assert.equal(getExchange(exchange.id).pendingRecoveryCandidate, undefined)
     assert.throws(() => runDraw(exchange.id, organizer), /private recovery candidate/)
     assert.throws(() => prepareRecoveryDraw(exchange.id, friend), /Only the organiser/)
-    for (const participant of afterLeave.participants) {
-      setSessionForTesting(participant)
-      assert.equal(getNotifications().some((notice) => notice.type === 'redraw-required'), true)
-    }
-
     createRestriction(exchange.id, organizer.id, friend.id, extra.id, 'directional')
     finalizeRestrictions(exchange.id, organizer.id)
     const prepared = prepareRecoveryDraw(exchange.id, organizer)
@@ -269,7 +263,6 @@ describe('exchange invitations, membership and draws', () => {
     for (const participant of redrawn.participants) {
       setSessionForTesting(participant)
       assert.equal(getOwnAssignment(exchange.id).status, 'ready')
-      assert.equal(getNotifications().some((notice) => notice.type === 'new-assignments-released'), true)
     }
   })
 
@@ -371,17 +364,10 @@ describe('exchange invitations, membership and draws', () => {
 
     for (const participant of updated.participants) {
       setSessionForTesting(participant)
-      assert.equal(getNotifications().length, 1)
-      assert.equal(getNotifications()[0].type, 'new-assignments-released')
-      assert.equal(getNotifications()[0].href, `/exchange/${exchange.id}#draw`)
-      assert.equal(getNotifications()[0].drawVersion, 2)
-      assert.equal(JSON.stringify(getNotifications()).includes('recipientId'), false)
       const ownAssignment = getOwnAssignment(exchange.id)
       assert.equal(ownAssignment.status, 'ready')
       assert.ok(replacement.some((assignment) => assignment.giverId === participant.id && assignment.recipientId === ownAssignment.recipient.id))
     }
-    setSessionForTesting({ id: 'unrelated-user' })
-    assert.deepEqual(getNotifications(), [])
   })
 
   it('requires finalised restrictions and preserves an active draw when no distinct valid matching exists', () => {
@@ -404,8 +390,6 @@ describe('exchange invitations, membership and draws', () => {
     assert.throws(() => redrawExchange(exchange.id, organizer), /No different valid draw/)
     assert.deepEqual(storedAssignments(exchange.id), oldAssignments)
     assert.equal(getExchange(exchange.id).drawVersion, oldVersion)
-    setSessionForTesting(organizer)
-    assert.deepEqual(getNotifications(), [])
   })
 
   it('preserves the active draw when restrictions make every replacement matching impossible', () => {

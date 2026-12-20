@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { AvatarArt } from './Avatar.jsx'
 import { Button, Notice } from './UI.jsx'
 import { getOwnAssignment } from '../services/exchanges.js'
@@ -7,15 +7,55 @@ import { getNotifications } from '../services/notifications.js'
 export default function AssignmentReveal({ exchangeId }) {
   const assignment = getOwnAssignment(exchangeId)
   const assignmentKey = `${exchangeId}:${assignment.drawVersion ?? 'none'}:${assignment.status}:${assignment.recipient?.id || ''}`
+  const notificationKey = `${exchangeId}:${assignment.drawVersion ?? 'none'}:${assignment.status}`
   const [revealedAssignmentKey, setRevealedAssignmentKey] = useState(null)
+  const [notificationResult, setNotificationResult] = useState({
+    key: null,
+    notification: null,
+    error: '',
+  })
   const isRevealed = revealedAssignmentKey === assignmentKey
-  const newDrawNotification = assignment.status === 'ready' && getNotifications().find((notification) => (
-    notification.exchangeId === exchangeId && notification.type === 'new-assignments-released' && notification.drawVersion === assignment.drawVersion
-  ))
+  const newDrawNotification = notificationResult.key === notificationKey
+    ? notificationResult.notification
+    : null
+  const notificationError = notificationResult.key === notificationKey
+    ? notificationResult.error
+    : ''
+
+  useEffect(() => {
+    let active = true
+    if (assignment.status !== 'ready') return () => { active = false }
+
+    getNotifications()
+      .then((notifications) => {
+        if (active) {
+          setNotificationResult({
+            key: notificationKey,
+            notification: notifications.find((notification) => (
+              notification.groupId === String(exchangeId)
+              && notification.type === 'draw_active'
+            )) || null,
+            error: '',
+          })
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          setNotificationResult({
+            key: notificationKey,
+            notification: null,
+            error: error.message || 'Could not load the draw notification.',
+          })
+        }
+      })
+
+    return () => { active = false }
+  }, [assignment.status, exchangeId, notificationKey])
 
   if (assignment.status === 'ready') {
     return <>
       {newDrawNotification && <Notice tone="success">The organiser completed a new draw. <a className="assignment-notification-link" href={newDrawNotification.href}>Your private assignment is ready to view.</a></Notice>}
+      {notificationError && <Notice tone="error">{notificationError}</Notice>}
       <section className={`assignment-reveal ${isRevealed ? 'assignment-revealed' : ''}`} aria-label="Your private Secret Santa assignment">
       <div className="assignment-decoration" aria-hidden="true"><span>✦</span><i>✳</i><span>✦</span></div>
       <span className="eyebrow">A LITTLE SECRET, JUST FOR YOU</span>

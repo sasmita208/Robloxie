@@ -1,5 +1,4 @@
 import { getProfileById, getSession } from './auth.js'
-import { addPrivateNotification } from './notifications.js'
 import { readStorage, writeStorage } from './storage.js'
 
 const EXCHANGE_KEY = 'exchanges'
@@ -53,16 +52,6 @@ function persistRequests(exchange, redrawRequests) {
   writeStorage(EXCHANGE_KEY, exchanges)
 }
 
-function notify(userId, exchangeId, type, title, message) {
-  return addPrivateNotification(userId, {
-    exchangeId,
-    type,
-    title,
-    message,
-    href: `/exchange/${exchangeId}#draw`,
-  })
-}
-
 export function getRedrawRequestData(exchangeId) {
   const exchange = requireExchange(exchangeId)
   const viewerId = getSession()?.id
@@ -103,10 +92,6 @@ export function createRedrawRequest(exchangeId, requesterId, reason = '') {
     reviewedBy: null,
   }
   persistRequests(exchange, [...requests, request])
-  const organizer = exchange.participants.find((person) => person.id === exchange.organizerId)
-  if (organizer) {
-    notify(organizer.id, exchangeId, 'redraw-request-received', 'A participant requested a redraw', `${currentName(requester)} asked you to consider a new Secret Santa draw.`)
-  }
   return requestView(exchange, request)
 }
 
@@ -131,10 +116,6 @@ function reviewRequest(exchangeId, organizerId, requestId, status) {
   const reviewedAt = new Date().toISOString()
   const updated = { ...request, status, updatedAt: reviewedAt, reviewedAt, reviewedBy: organizerId }
   persistRequests(exchange, requests.map((item) => item.id === requestId ? updated : item))
-  const statusLabel = status === 'approved' ? 'approved' : 'declined'
-  notify(request.requesterId, exchangeId, `redraw-request-${status}`, `Your redraw request was ${statusLabel}`, status === 'approved'
-    ? 'The organiser approved your request to consider a redraw. The current draw remains active unless the organiser separately starts a new draw.'
-    : 'The organiser declined your request. Your current assignment remains available.')
   return requestView(exchange, updated)
 }
 

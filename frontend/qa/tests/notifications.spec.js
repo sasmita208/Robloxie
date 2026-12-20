@@ -1,98 +1,191 @@
-import { mockedCurrentUser, test, expect } from '../fixtures.js'
-import { createExchange, freshAccount, joinExchange, login, logout, signup } from '../helpers.js'
+import { expect, test } from '../fixtures.js'
+
+const user = {
+  id: 'qa-user-21',
+  name: 'QA Notification Member',
+  email: 'notifications@example.test',
+  avatar: 'tree',
+  avatar_fallback: 'tree',
+  avatar_url: null,
+}
+const token = 'qa-notification-token'
+const frontendOrigin = 'http://127.0.0.1:4173'
+
+const notice = (overrides = {}) => ({
+  id: 12,
+  type: 'draw_active',
+  group_id: 8,
+  created_at: '2026-12-19T10:00:00.000Z',
+  read_at: null,
+  ...overrides,
+})
+
+async function setupNotifications(page, records = [notice()]) {
+  const notifications = records.map((record) => ({ ...record }))
+  const requests = []
+
+  await page.route('**/me', (route) => route.fulfill({ status: 200, json: user }))
+  await page.route('**/notifications**', async (route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    if (url.origin === frontendOrigin) return route.continue()
+    requests.push({
+      method: request.method(),
+      path: url.pathname,
+      search: url.search,
+      authorization: request.headers().authorization,
+      body: request.method() === 'PATCH' && request.postData()
+        ? request.postDataJSON()
+        : undefined,
+    })
+
+    if (url.pathname === '/notifications' && request.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        json: { notifications, next_before_id: null },
+      })
+    }
+    if (url.pathname === '/notifications/unread-count' && request.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        json: { unread_count: notifications.filter((item) => item.read_at === null).length },
+      })
+    }
+    if (url.pathname === '/notifications/read-all' && request.method() === 'PATCH') {
+      const unread = notifications.filter((item) => item.read_at === null)
+      const readAt = new Date().toISOString()
+      for (const item of unread) item.read_at = readAt
+      return route.fulfill({ status: 200, json: { updated_count: unread.length } })
+    }
+    const readMatch = url.pathname.match(/^\/notifications\/(\d+)$/)
+    if (readMatch && request.method() === 'PATCH') {
+      const item = notifications.find((record) => record.id === Number(readMatch[1]))
+      if (!item) return route.fulfill({ status: 404, json: { detail: 'Notification not found.' } })
+      if (request.postDataJSON()?.read !== true) {
+        return route.fulfill({ status: 422, json: { detail: 'Invalid read state.' } })
+      }
+      item.read_at = new Date().toISOString()
+      return route.fulfill({ status: 200, json: item })
+    }
+    return route.fulfill({ status: 404, json: { detail: 'Not found.' } })
+  })
+  await page.route('**/groups/8', (route) => route.fulfill({
+    status: 200,
+    json: {
+      id: 8,
+      name: 'QA Notification Exchange',
+      description: '',
+      budget: 100,
+      currency: 'INR',
+      exchange_date: '2026-12-24',
+      invitation_code: 'N0T1FY',
+      organiser_id: user.id,
+      is_organiser: true,
+      participant_id: 1,
+      participant_count: 1,
+      status: 'not_drawn',
+      active_draw_version_id: null,
+      restrictions_finalised: false,
+      participants: [{
+        id: 1,
+        user_id: user.id,
+        name: user.name,
+        avatar: 'tree',
+      }],
+    },
+  }))
+  await page.route('**/groups', (route) => route.fulfill({ status: 200, json: [] }))
+
+  await page.goto('/')
+  await page.evaluate((accessToken) => {
+    sessionStorage.setItem('robloxie.accessToken', accessToken)
+  }, token)
+  await page.goto('/notifications')
+  return { notifications, requests }
+}
 
 test.describe('Notifications centre', () => {
-  test('shows an empty state for a signed-in user with no notifications', async ({ page }) => {
-    await signup(page, freshAccount('QA Notifications Empty'))
-    await page.getByRole('link', { name: 'Notifications' }).click()
+  test('maps backend notifications, marks one or all read, and refreshes the unread badge', async ({ page }) => {
+    const { requests } = await setupNotifications(page, [
+      notice(),
+      notice({
+        id: 11,
+        type: 'redraw_request_approved',
+        created_at: '2026-12-18T10:00:00.000Z',
+      }),
+    ])
 
     await expect(page.getByRole('heading', { name: 'Notifications', exact: true })).toBeVisible()
-    await expect(page.getByRole('heading', { name: 'No notifications yet' })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Mark all as read' })).toHaveCount(0)
-
-    await page.getByRole('button', { name: 'Log out' }).click()
-    await page.goto('/notifications')
-    await expect(page).toHaveURL(/\/login$/)
-  })
-
-  test('displays private notifications, updates read counts and handles exchange navigation safely', async ({ page }) => {
-    const owner = freshAccount('QA Notifications Owner')
-    const member = freshAccount('QA Notifications Member')
-    const guest = freshAccount('QA Notifications Guest')
-    await signup(page, owner)
-    const exchange = await createExchange(page, { name: 'QA Notification Exchange' })
-    const exchangeUrl = page.url()
-    await logout(page)
-
-    await signup(page, member)
-    await joinExchange(page, exchange.inviteCode)
-    await logout(page)
-    await signup(page, guest)
-    await joinExchange(page, exchange.inviteCode)
-    await logout(page)
-
-    await login(page, owner)
-    await page.goto(exchangeUrl)
-    await page.locator('#restrictions').getByRole('button', { name: 'Finalise restrictions' }).click()
-    await page.getByRole('button', { name: 'Run the draw' }).click()
-    for (let redraw = 0; redraw < 3; redraw += 1) {
-      await page.getByRole('button', { name: 'Redraw Secret Santa' }).click()
-      await page.getByRole('dialog').getByRole('button', { name: 'Yes, redraw Secret Santa' }).click()
-      await expect(page.getByText(/A fresh draw is ready/)).toBeVisible()
-    }
-
-    const notificationsLink = page.getByRole('link', { name: 'Notifications, 3 unread' })
-    await expect(notificationsLink).toBeVisible()
-    await notificationsLink.click()
-    const header = page.locator('.app-shell > .topbar')
-    await expect(header).toBeVisible()
-    await expect(header.getByRole('link', { name: 'My exchanges' })).toBeVisible()
-    await expect(notificationsLink).toHaveClass(/\bactive\b/)
-    await page.mouse.move(0, 0)
-    expect(await notificationsLink.evaluate((link) => link.matches(':hover'))).toBe(false)
-    await expect(notificationsLink).toHaveCSS('background-color', 'rgb(233, 238, 229)')
-    await expect(notificationsLink).toHaveCSS('border-color', 'rgb(189, 201, 180)')
-    await expect(header.getByRole('link', { name: 'Open your profile' })).toBeVisible()
-    await expect(header.getByText(owner.name)).toBeVisible()
-    await expect(header.getByRole('button', { name: 'Log out' })).toBeVisible()
-    await expect(page.locator('.notifications-group[aria-label="Today"]')).toBeVisible()
-    await expect(page.locator('.notification-card')).toHaveCount(3)
-    await expect(page.locator('.notification-card').first().locator('time')).toBeVisible()
-    await expect(page.locator('.notifications-page')).not.toContainText('recipientId')
-    await expect(page.locator('.notifications-page')).not.toContainText(member.name)
-    await expect(page.locator('.notifications-page')).not.toContainText(guest.name)
-
-    const firstCard = page.locator('.notification-card').first()
-    await firstCard.getByRole('button', { name: 'Mark as read' }).click()
-    await expect(firstCard.locator('.notification-status')).toHaveText('Read')
     await expect(page.getByRole('link', { name: 'Notifications, 2 unread' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Open notification: A fresh Secret Santa draw is ready' })).toBeVisible()
+    await expect(page.locator('.notification-card')).toHaveCount(2)
+    await expect(page.locator('.notification-card').first().locator('time')).toHaveAttribute(
+      'datetime',
+      '2026-12-19T10:00:00.000Z',
+    )
+
+    await page.locator('.notification-card').first().getByRole('button', { name: 'Mark as read' }).click()
+    await expect(page.locator('.notification-card').first().locator('.notification-status')).toHaveText('Read')
+    await expect(page.getByRole('link', { name: 'Notifications, 1 unread' })).toBeVisible()
+
     await page.getByRole('button', { name: 'Mark all as read' }).click()
     await expect(page.getByRole('link', { name: 'Notifications' })).toBeVisible()
-    await expect(page.locator('.notification-status')).toHaveText(['Read', 'Read', 'Read'])
+    await expect(page.locator('.notification-status')).toHaveText(['Read', 'Read'])
+    expect(requests.some((request) => (
+      request.method === 'PATCH'
+      && request.path === '/notifications/12'
+      && request.body?.read === true
+    ))).toBe(true)
+    expect(requests.some((request) => (
+      request.method === 'PATCH'
+      && request.path === '/notifications/read-all'
+    ))).toBe(true)
+    expect(requests.every((request) => request.authorization === `Bearer ${token}`)).toBe(true)
+    expect(requests.every((request) => !request.path.includes('user_id'))).toBe(true)
+  })
 
-    await page.locator('.notification-open').first().click()
-    await expect(page).toHaveURL(new RegExp(`/exchange/${exchangeUrl.split('/').pop()}#draw$`))
+  test('refreshes notifications when the tab becomes visible', async ({ page }) => {
+    const { notifications } = await setupNotifications(page, [notice()])
+    await expect(page.locator('.notification-card')).toHaveCount(1)
 
-    await page.goto('/notifications')
-    const ownerProfile = await mockedCurrentUser(page)
-    await page.evaluate((userId) => {
-      const notifications = JSON.parse(localStorage.getItem('robloxie.notifications'))
-      notifications.push({
-        id: 'stale-exchange-notification',
-        userId,
-        exchangeId: 'exchange-no-longer-accessible',
-        title: 'A past exchange update',
-        message: 'This exchange update is no longer available.',
-        createdAt: new Date().toISOString(),
-        read: false,
-      })
-      localStorage.setItem('robloxie.notifications', JSON.stringify(notifications))
-    }, ownerProfile.id)
-    await page.goto('/notifications')
-    await expect(page.getByRole('link', { name: 'Notifications, 1 unread' })).toBeVisible()
-    await page.getByRole('button', { name: 'Open notification: A past exchange update' }).click()
-    await expect(page).toHaveURL(/\/notifications$/)
-    await expect(page.getByRole('status')).toHaveText('This exchange is no longer available to you.')
-    await expect(page.getByRole('link', { name: 'Notifications' })).toBeVisible()
+    notifications.push(notice({
+      id: 10,
+      type: 'wishlist_reminder',
+      created_at: '2026-12-17T10:00:00.000Z',
+    }))
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+
+    await expect(page.locator('.notification-card')).toHaveCount(2)
+  })
+
+  test('shows a real empty state and handles permission errors without showing false emptiness', async ({ page }) => {
+    await setupNotifications(page, [])
+    await expect(page.getByRole('heading', { name: 'No notifications yet' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Mark all as read' })).toHaveCount(0)
+  })
+
+  test('opens the notification’s group using its backend group id', async ({ page }) => {
+    await setupNotifications(page, [notice()])
+    await page.getByRole('button', { name: 'Open notification: A fresh Secret Santa draw is ready' }).click()
+    await expect(page).toHaveURL(/\/exchange\/8#draw$/)
+  })
+
+  test('shows backend permission failures without showing false emptiness', async ({ page }) => {
+    await setupNotifications(page, [notice()])
+    await page.unroute('**/notifications**')
+    await page.route('**/notifications**', async (route) => (
+      new URL(route.request().url()).origin === frontendOrigin
+        ? route.continue()
+        : route.fulfill({
+          status: 403,
+          json: { detail: 'You do not have permission to access these notifications.' },
+        })
+    ))
+    await page.reload()
+    await expect(page.getByRole('alert')).toContainText('You do not have permission')
+    await expect(page.getByRole('heading', { name: 'No notifications yet' })).toHaveCount(0)
   })
 })

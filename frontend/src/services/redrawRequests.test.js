@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
 import { setSessionForTesting } from './auth.js'
 import { createExchange, getExchange, getExchangeForMember, joinExchange, listForUser, runDraw } from './exchanges.js'
-import { getNotifications } from './notifications.js'
 import {
   approveRedrawRequest,
   cancelRedrawRequest,
@@ -71,11 +70,6 @@ describe('private redraw requests', () => {
     assert.equal(storedExchange(exchange.id).drawStatus, 'drawn')
     assert.ok(storedExchange(exchange.id).assignments)
 
-    signInAs(organizer.id)
-    assert.equal(getNotifications().filter((notice) => notice.type === 'redraw-request-received').length, 2)
-    assert.equal(JSON.stringify(getNotifications()).includes('Please consider a fresh draw.'), false)
-    signInAs(alice.id)
-    assert.equal(getNotifications().length, 0)
     signInAs('not-a-member')
     assert.throws(() => getRedrawRequestData(exchange.id), /active exchange participant/)
   })
@@ -127,12 +121,6 @@ describe('private redraw requests', () => {
     signInAs(bob.id)
     assert.equal(getRedrawRequestData(exchange.id).requests[0].status, 'rejected')
 
-    signInAs(alice.id)
-    assert.deepEqual(getNotifications().map((notice) => notice.type), ['redraw-request-approved'])
-    assert.equal(getNotifications()[0].href, `/exchange/${exchange.id}#draw`)
-    assert.equal(getNotifications()[0].message.includes('current draw remains active'), true)
-    signInAs(bob.id)
-    assert.deepEqual(getNotifications().map((notice) => notice.type), ['redraw-request-rejected'])
   })
 
   it('keeps requests isolated by exchange and rejects submissions when no active draw exists', () => {

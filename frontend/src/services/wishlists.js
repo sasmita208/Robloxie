@@ -1,7 +1,6 @@
 
 import {
   getMyWishlist,
-  getParticipantWishlist,
   addWishlistItem,
   editWishlistItem,
   removeWishlistItem,
@@ -14,33 +13,29 @@ export async function listWishlistsForExchange(
   currentUserId,
   budget
 ) {
-  const results = await Promise.all(
-    participants.map(async (participant) => {
-      const wishlist =
-        String(participant.id) === String(currentUserId)
-          ? await getMyWishlist(exchangeId)
-          : await getParticipantWishlist(exchangeId, participant.id)
-
-      return {
-        ...wishlist,
-        userId: String(participant.id),
-        displayName: participant.name || 'Participant',
-        items: wishlist.items.map((item) => ({
-          ...item,
-          exceedsBudget:
-            item.estimatedPrice !== null &&
-            Number(item.estimatedPrice) > Number(budget),
-        })),
-      }
-    })
+  const participant = participants.find(
+    (person) => String(person.id) === String(currentUserId)
   )
+  if (!participant) {
+    throw new Error('You are not an active participant in this exchange.')
+  }
 
-  return results
+  const wishlist = await getMyWishlist(exchangeId)
+  return [{
+    ...wishlist,
+    userId: String(currentUserId),
+    displayName: participant.name || 'Participant',
+    items: wishlist.items.map((item) => ({
+      ...item,
+      exceedsBudget:
+        item.estimatedPrice !== null &&
+        Number(item.estimatedPrice) > Number(budget),
+    })),
+  }]
 }
 
 export async function createWishlistItem(exchangeId, _userId, input) {
-  await addWishlistItem(exchangeId, input)
-  return getMyWishlist(exchangeId)
+  return addWishlistItem(exchangeId, input)
 }
 
 export async function updateWishlistItem(
@@ -49,13 +44,11 @@ export async function updateWishlistItem(
   itemId,
   input
 ) {
-  await editWishlistItem(exchangeId, itemId, input)
-  return getMyWishlist(exchangeId)
+  return editWishlistItem(exchangeId, itemId, input)
 }
 
 export async function deleteWishlistItem(exchangeId, _userId, itemId) {
-  await removeWishlistItem(exchangeId, itemId)
-  return getMyWishlist(exchangeId)
+  return removeWishlistItem(exchangeId, itemId)
 }
 
 export async function setWishlistCompletion(exchangeId, _userId, isComplete) {

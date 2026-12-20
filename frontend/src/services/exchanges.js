@@ -1,6 +1,5 @@
 import { readStorage, writeStorage } from './storage.js'
 import { getProfileById, getSession } from './auth.js'
-import { addDrawNotifications, addPrivateNotifications } from './notifications.js'
 
 const EXCHANGE_KEY = 'exchanges'
 const WISHLIST_KEY = 'wishlists'
@@ -159,19 +158,6 @@ export function joinExchange(code, user) {
   }
   exchanges[index] = updated
   save(exchanges)
-  if (exchange.drawStatus === 'drawn' || exchange.drawStatus === 'redraw-required') {
-    const noticeAt = new Date().toISOString()
-    const affected = [...new Set([...updated.participants.map((person) => person.id), exchange.organizerId])]
-    addPrivateNotifications(affected.map((userId) => ({
-        userId,
-        exchangeId: exchange.id,
-        type: 'redraw-required',
-        title: 'A fresh draw is needed',
-        message: 'The participant list changed after the draw. The organiser needs to review the exchange before preparing new assignments.',
-        href: `/exchange/${exchange.id}#draw`,
-        createdAt: noticeAt,
-      })))
-  }
   // A new membership always starts with a fresh list, including legacy records
   // left behind by an older version of the leave flow.
   clearMembershipWishlist(exchange.id, user.id)
@@ -388,13 +374,6 @@ export function approveRecoveryDraw(exchangeId, user) {
   }
   exchanges[index] = updated
   save(exchanges)
-  try {
-    addDrawNotifications(exchange.id, exchange.participants, drawVersion, createdAt)
-  } catch (error) {
-    exchanges[index] = exchange
-    save(exchanges)
-    throw error
-  }
   return exchangeView(updated)
 }
 
@@ -519,19 +498,6 @@ export function leaveExchange(exchangeId, user) {
   }
   exchanges[index] = updated
   save(exchanges)
-  if (drawStatus === 'redraw-required') {
-    const noticeAt = departure.createdAt
-    const recipients = [...new Set([...updated.participants.map((person) => person.id), exchange.organizerId])]
-    addPrivateNotifications(recipients.map((userId) => ({
-      userId,
-      exchangeId: exchange.id,
-      type: 'redraw-required',
-      title: 'A participant left the exchange',
-      message: `${departure.name} left “${exchange.name}”. The previous draw is invalid; the organiser will review members and restrictions before preparing a replacement.`,
-      href: `/exchange/${exchange.id}#draw`,
-      createdAt: noticeAt,
-    })))
-  }
   clearMembershipWishlist(exchange.id, user.id)
   return exchangeView(updated)
 }
@@ -668,12 +634,5 @@ export function redrawExchange(exchangeId, user) {
 
   exchanges[index] = updated
   save(exchanges)
-  try {
-    addDrawNotifications(exchange.id, exchange.participants, drawVersion, createdAt)
-  } catch (error) {
-    exchanges[index] = exchange
-    save(exchanges)
-    throw error
-  }
   return exchangeView(updated)
 }
